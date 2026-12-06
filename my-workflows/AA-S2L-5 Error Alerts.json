@@ -35,6 +35,7 @@
           "name": "AA-S2L Supabase"
         }
       },
+      "onError": "continueRegularOutput",
       "notes": "Reads the Slack channel and alert email. If the database itself is down, it continues anyway and the next node uses fallback values."
     },
     {
@@ -60,8 +61,8 @@
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.8,
       "position": [
-        688,
-        160
+        672,
+        112
       ],
       "id": "417907c2-3f0f-41b3-bc9f-7789a8875795",
       "name": "Log alert (Execute a SQL query)",
@@ -71,6 +72,7 @@
           "name": "AA-S2L Supabase"
         }
       },
+      "onError": "continueRegularOutput",
       "notes": "Saves the alert in the alerts table (the dashboard can show it)"
     },
     {
@@ -91,7 +93,7 @@
       "typeVersion": 2.7,
       "position": [
         672,
-        0
+        -112
       ],
       "id": "3f6d075a-afdc-41d2-8b5e-0eaaadaae499",
       "name": "Alert in Slack (Send a message)",
@@ -118,8 +120,8 @@
       "type": "n8n-nodes-base.gmail",
       "typeVersion": 2.2,
       "position": [
-        896,
-        -64
+        912,
+        -128
       ],
       "id": "5c2f668d-9e5c-447d-8e43-8f177b7bb975",
       "name": "Alert by email (Slack failed) - Send a message",
@@ -189,7 +191,7 @@
     "executionOrder": "v1",
     "binaryMode": "separate"
   },
-  "versionId": "3ccf82ac-6de8-4af3-aac8-c092d429ea67",
+  "versionId": "e502facd-af9d-4395-85f5-02814cbbea5b",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "c3005fb383106b154c0cabcf7e6068a406c213ecf488ca0f944eb6a0246db863"
