@@ -1,0 +1,173 @@
+{
+  "name": "AA-S2L-0 Test Lead Sender",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "// ===== from lib/util.mjs (tested in tests/) =====\n// Small helpers shared by every workflow. Plain JavaScript with no imports,\n// because n8n Code nodes cannot import files: scripts/build-workflows.mjs pastes\n// these functions into the Code nodes, so the tested code is the code that runs.\n\n// 53-bit string hash (cyrb53), run twice with different seeds -> 26 hex chars.\n// Used only to build dedupe keys, not for security.\nfunction hashText(str) {\n  const run = (seed) => {\n    let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;\n    for (let i = 0; i < str.length; i++) {\n      const ch = str.charCodeAt(i);\n      h1 = Math.imul(h1 ^ ch, 2654435761);\n      h2 = Math.imul(h2 ^ ch, 1597334677);\n    }\n    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);\n    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);\n    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, \"0\");\n  };\n  return run(1) + run(7).slice(0, 12);\n}\n\n// Trim, collapse spaces, drop control characters (Postgres rejects \\u0000), cap length.\nfunction cleanText(v, max = 500) {\n  if (v === undefined || v === null) return null;\n  if (Array.isArray(v)) v = v.join(\", \");\n  const s = String(v).replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]/g, \"\").replace(/[ \\t]+/g, \" \").trim();\n  if (!s) return null;\n  return s.length > max ? s.slice(0, max) : s;\n}\n\nfunction isEmail(s) {\n  return typeof s === \"string\" && /^[^\\s@<>()[\\],;:\"]+@[^\\s@<>()[\\],;:\"]+\\.[a-z]{2,}$/i.test(s);\n}\n\nfunction escapeHtml(s) {\n  return String(s ?? \"\").replace(/&/g, \"&amp;\").replace(/</g, \"&lt;\").replace(/>/g, \"&gt;\").replace(/\"/g, \"&quot;\").replace(/'/g, \"&#39;\");\n}\n\n// --- SQL literals --------------------------------------------------------\n// Every value that reaches SQL goes through one of these two functions.\n// Single quotes are doubled (standard_conforming_strings is on in Postgres,\n// so backslashes are plain characters). This is the only escaping path.\nfunction sqlText(v) {\n  if (v === undefined || v === null) return \"null\";\n  return \"'\" + String(v).replace(/\\u0000/g, \"\").replace(/'/g, \"''\") + \"'\";\n}\n\nfunction stripNul(v) {\n  if (typeof v === \"string\") return v.replace(/\\u0000/g, \"\");\n  if (Array.isArray(v)) return v.map(stripNul);\n  if (v && typeof v === \"object\") {\n    const o = {};\n    for (const [k, x] of Object.entries(v)) if (x !== undefined) o[k] = stripNul(x);\n    return o;\n  }\n  return v;\n}\n\nfunction sqlJson(obj) {\n  return sqlText(JSON.stringify(stripNul(obj ?? null))) + \"::jsonb\";\n}\n\nfunction addMinutes(date, minutes) {\n  return new Date(new Date(date).getTime() + minutes * 60000);\n}\n\nfunction toIso(d) {\n  if (d === undefined || d === null || d === \"\") return null;\n  const t = typeof d === \"number\" ? new Date(d < 1e12 ? d * 1000 : d) : new Date(d);\n  return isNaN(t.getTime()) ? null : t.toISOString();\n}\n\nfunction firstName(fullName) {\n  const n = cleanText(fullName, 120);\n  if (!n) return \"there\";\n  return n.split(\" \")[0];\n}\n\nfunction splitName(fullName) {\n  const n = cleanText(fullName, 120) || \"\";\n  const parts = n.split(\" \");\n  return { first: parts[0] || \"\", last: parts.slice(1).join(\" \") };\n}\n\n\n// ===== from scripts/samples.mjs (tested in tests/) =====\n// Made-up test leads (no real people). Emails use example.com, which can never\n// receive mail. While testing, the \"test_recipient\" setting sends every email to\n// your own inbox instead.\n\nconst PROFILES = {\n  qualified: {\n    full_name: \"Dana Whitfield\", company: \"Ledgerline Software\", website: \"ledgerline.example.com\",\n    job_title: \"Head of Marketing\", company_size: \"51-200\", monthly_budget: \"$3,000-$10,000\",\n    message: \"We sell accounting software to mid-size firms and need more demo calls from paid ads.\",\n  },\n  not_qualified: {\n    full_name: \"Rico Salas\", company: \"Rico's Taco Truck\", website: \"\",\n    job_title: \"Owner\", company_size: \"1-10\", monthly_budget: \"Under $1,500\",\n    message: \"Want more people to come to my food truck on weekends.\",\n  },\n  review: {\n    full_name: \"Priya Menon\", company: \"Atlas Freight Systems\", website: \"atlasfreight.example.com\",\n    job_title: \"Operations Manager\", company_size: \"201-500\", monthly_budget: \"Not sure\",\n    message: \"Exploring options for B2B lead generation, budget not decided yet.\",\n  },\n};\n\nfunction emailFor(name, tag) {\n  return `${name.toLowerCase().replace(/[^a-z]+/g, \".\")}+${tag}@example.com`;\n}\n\nfunction websiteLead(tag = Date.now().toString(36), profile = \"qualified\") {\n  const p = PROFILES[profile];\n  return {\n    source: \"website\",\n    submission_id: `web-${tag}`,\n    submitted_at: new Date().toISOString(),\n    ...p,\n    email: emailFor(p.full_name, tag),\n    phone: \"+12015550123\",\n    form_name: \"Apply for a strategy call\",\n  };\n}\n\nfunction referralLead(tag = Date.now().toString(36), profile = \"qualified\") {\n  const p = { ...PROFILES[profile], full_name: profile === \"qualified\" ? \"Marcus Okafor\" : PROFILES[profile].full_name, company: profile === \"qualified\" ? \"Brightpath IT Services\" : PROFILES[profile].company };\n  return {\n    source: \"referral\",\n    submission_id: `ref-${tag}`,\n    submitted_at: new Date().toISOString(),\n    ...p,\n    email: emailFor(p.full_name, tag),\n    phone: \"+12015550145\",\n    referred_by: \"Helen Cho (partner, Cho Advisory)\",\n  };\n}\n\n// Shaped like a real Meta lead-ads webhook, with the answers (field_data)\n// already filled in, as if the \"get lead details\" call had run.\nfunction metaLead(tag = Date.now().toString(36), profile = \"qualified\") {\n  const p = { ...PROFILES[profile], full_name: profile === \"qualified\" ? \"Sofia Lindqvist\" : PROFILES[profile].full_name };\n  const now = Math.floor(Date.now() / 1000);\n  return {\n    object: \"page\",\n    entry: [{\n      id: \"100000000000001\",\n      time: now,\n      changes: [{\n        field: \"leadgen\",\n        value: {\n          leadgen_id: `meta-${tag}`,\n          form_id: \"880000000000001\",\n          page_id: \"100000000000001\",\n          ad_id: \"120000000000001\",\n          campaign_name: \"AA - B2B Demo Calls - Nov\",\n          created_time: now,\n          field_data: [\n            { name: \"full_name\", values: [p.full_name] },\n            { name: \"email\", values: [emailFor(p.full_name, tag)] },\n            { name: \"phone_number\", values: [\"+12015550177\"] },\n            { name: \"company_name\", values: [p.company] },\n            { name: \"job_title\", values: [p.job_title] },\n            { name: \"company_size\", values: [p.company_size] },\n            { name: \"monthly_marketing_budget\", values: [p.monthly_budget] },\n            { name: \"what_do_you_need_help_with\", values: [p.message] },\n          ],\n        },\n      }],\n    }],\n  };\n}\n\n\n// ===== this step =====\n// Answers from the form \"Choose test\"\nconst answer = $('Choose test (On form submission)').first().json;\nconst BASE = 'https://n8ndemo.remotelyx.com';\nconst WEBHOOK_URL = BASE + (answer.Webhook === 'Test' ? '/webhook-test/' : '/webhook/') + 'aa-s2l-lead';\nconst SCENARIO = answer.Scenario || 'all';\n\nconst run = Date.now().toString(36);\n\n// A Meta lead with a broken email -> \"Bad data (first time)\"\nconst bad = metaLead(run + 'b1');\nbad.entry[0].changes[0].value.field_data.find(f => f.name === 'email').values = ['not-an-email'];\n\n// One website lead sent 3 times -> copy 1 \"New lead\", copies 2 and 3 \"Duplicate\"\nconst dup = websiteLead(run + 'dup');\n\nconst tests = {\n  new: [\n    ['Meta, qualified', metaLead(run + 'm1')],\n    ['Website, qualified', websiteLead(run + 'w1')],\n    ['Referral, qualified', referralLead(run + 'r1')],\n    ['Meta, not qualified', metaLead(run + 'm2', 'not_qualified')],\n    ['Meta, needs review', metaLead(run + 'm3', 'review')],\n  ],\n  bad: [\n    ['Bad email, copy 1', bad],\n    ['Bad email, copy 2', bad],\n  ],\n  duplicate: [\n    ['Website duplicate, copy 1', dup],\n    ['Website duplicate, copy 2', dup],\n    ['Website duplicate, copy 3', dup],\n  ],\n};\n\nconst list = SCENARIO === 'all' ? [...tests.new, ...tests.bad, ...tests.duplicate] : tests[SCENARIO];\nreturn list.map(([label, payload]) => ({ json: { label, url: WEBHOOK_URL, payload, scenario: SCENARIO } }));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ],
+      "id": "dfab6854-d9fb-461e-8e99-2ee1a8e6c656",
+      "name": "Make test leads (Code in JavaScript)"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.payload) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 300
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        640,
+        0
+      ],
+      "id": "cec4dc94-5455-4dcc-9b0c-040117105d5c",
+      "name": "Post to lead webhook (HTTP Request)",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "9KJWKDCTTfHG9JNx",
+          "name": "AA-S2L Webhook Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "return $input.all().map((i, n) => ({ json: { test: $('Make test leads (Code in JavaScript)').all()[n].json.label, answer: i.json } }));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        864,
+        0
+      ],
+      "id": "962a9860-b43a-4dc3-853f-0c7c455dcb94",
+      "name": "Show results (Code in JavaScript)"
+    },
+    {
+      "parameters": {
+        "formTitle": "AA-S2L test leads",
+        "formDescription": "Prod = workflow 1 must be active. Test = workflow 1 must be listening (catches only the first lead).",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Webhook",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Prod"
+                  },
+                  {
+                    "option": "Test"
+                  }
+                ]
+              },
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Scenario",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "all"
+                  },
+                  {
+                    "option": "new"
+                  },
+                  {
+                    "option": "bad"
+                  },
+                  {
+                    "option": "duplicate"
+                  }
+                ]
+              },
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.6,
+      "position": [
+        224,
+        0
+      ],
+      "id": "746b216b-6794-49fe-a1df-66eafd6f04c6",
+      "name": "Choose test (On form submission)",
+      "webhookId": "5a09d355-cfdc-4003-8a11-57033d80841b"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Make test leads (Code in JavaScript)": {
+      "main": [
+        [
+          {
+            "node": "Post to lead webhook (HTTP Request)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post to lead webhook (HTTP Request)": {
+      "main": [
+        [
+          {
+            "node": "Show results (Code in JavaScript)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Choose test (On form submission)": {
+      "main": [
+        [
+          {
+            "node": "Make test leads (Code in JavaScript)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "be4530b9-70dd-4d26-8835-515d53ac33dc",
+  "meta": {
+    "instanceId": "c3005fb383106b154c0cabcf7e6068a406c213ecf488ca0f944eb6a0246db863"
+  },
+  "nodeGroups": [],
+  "id": "ScNvGFkfgVpqGWtg",
+  "tags": []
+}

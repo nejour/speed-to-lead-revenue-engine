@@ -1,7 +1,7 @@
 # Speed-to-Lead Revenue Engine (AA-)
 
-Live dashboard: `https://<your-project>.vercel.app` (fill in after deploying, see `Steps/Project-2-Step-by-Step-Guide.md`)
-Website form: `/apply` · Referral form: `/refer` · n8n workflows: `n8n/*.json`
+Live dashboard: `https://<your-project>.vercel.app` (fill in after deploying)
+Website form: `/apply` · Referral form: `/refer` · n8n workflows: `my-workflows/*.json`
 
 ## How it works
 
@@ -97,7 +97,6 @@ Dashboard
 - In production, Meta needs one extra HTTP node to fetch the lead's answers from the Graph API using `leadgen_id`.
 
 ## Files
-- `n8n/` the 7 workflows to import · `supabase/` schema, sample data, removal script · `data/ad-spend.csv` the ad spend sheet
+- `my-workflows/` the n8n workflows (exports of the built workflows, import into n8n) · `supabase/` schema, sample data, removal script · `data/ad-spend.csv` the ad spend sheet
 - `api/` Vercel functions · `index.html` dashboard · `optin.html` website and referral forms
 - `lib/` the logic used in n8n and the dashboard · `tests/` · `scripts/` (build workflows, sample data, test senders, local preview)
-- `Steps/Project-2-Step-by-Step-Guide.md` setup, test and Loom script

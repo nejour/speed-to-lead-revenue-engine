@@ -1,0 +1,269 @@
+{
+  "name": "AA-S2L-6 Watchdog",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        0
+      ],
+      "id": "e07ed547-93e6-41fe-a470-5eb7fb3c32f7",
+      "name": "Schedule Trigger",
+      "notes": "Starts the watchdog every 5 minutes, which is the same as our first-reply target (5 minutes)."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select * from app_settings",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        224,
+        0
+      ],
+      "id": "455904c9-4e8d-471d-8184-2710c060d59d",
+      "name": "Load settings (Execute a SQL query)",
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "gUFUCYtZs01Ea9Qg",
+          "name": "AA-S2L Supabase"
+        }
+      },
+      "notes": "Reads the Slack channel, alert email and sender name."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "with s as (select * from app_settings),\nhb as (\n  insert into heartbeats (name, last_run_at) values ('watchdog', now())\n  on conflict (name) do update set last_run_at = now()\n),\nproblems as (\n  select 'slow-reply:' || l.id as alert_key, 'warning' as level, 'A lead is still waiting for a first reply' as title,\n         coalesce(l.full_name, l.email) || ' (' || l.source || ') opted in ' ||\n         round(extract(epoch from now() - l.opted_in_at) / 60) || ' minutes ago and has had no email yet.' as details\n  from leads l, s\n  where l.first_reply_at is null and not l.automation_paused and l.origin = 'live'\n    and l.opted_in_at < now() - make_interval(mins => s.first_reply_sla_minutes)\n    and l.opted_in_at > now() - interval '3 days'\n  union all\n  select 'review-waiting:' || l.id, 'warning', 'A lead needs your review',\n         coalesce(l.full_name, l.email) || ' (' || l.source || ') has waited 4+ hours for a person to review: ' || coalesce(l.reason, '')\n  from leads l\n  where l.qualification = 'Needs Review' and not l.automation_paused and l.booked_at is null and l.origin = 'live'\n    and l.opted_in_at < now() - interval '4 hours' and l.opted_in_at > now() - interval '7 days'\n  union all\n  select 'msg-failed:' || m.id, 'error', 'Email could not be sent',\n         m.kind || ' to ' || coalesce(m.sent_to, m.to_email) || ' failed ' || m.attempts || ' times: ' || coalesce(m.last_error, 'unknown error')\n  from messages m where m.status = 'failed'\n  union all\n  select 'msg-stuck:' || m.id, 'error', 'Email stuck while sending (check Gmail before resending)',\n         m.kind || ' to ' || coalesce(m.sent_to, m.to_email) || ' has been \"sending\" since ' || to_char(m.claimed_at, 'YYYY-MM-DD HH24:MI') || ' UTC.'\n  from messages m where m.status = 'sending' and m.claimed_at < now() - interval '10 minutes'\n  union all\n  select 'sender-down:' || to_char(date_trunc('hour', now()), 'YYYYMMDDHH24'), 'error', 'The Message Sender workflow is not running',\n         'Last run: ' || coalesce(to_char(max(h.last_run_at), 'YYYY-MM-DD HH24:MI') || ' UTC', 'never') || '. No emails are going out.'\n  from (select 1) one left join heartbeats h on h.name = 'sender'\n  having max(h.last_run_at) is null or max(h.last_run_at) < now() - interval '5 minutes'\n  union all\n  select 'overdue:' || to_char(date_trunc('hour', now()), 'YYYYMMDDHH24'), 'error', 'Emails are overdue',\n         count(*) || ' email(s) should have gone out more than 10 minutes ago.'\n  from messages where status = 'pending' and send_at < now() - interval '10 minutes'\n  having count(*) > 0\n),\nins as (\n  insert into alerts (alert_key, level, title, details)\n  select alert_key, level, title, details from problems\n  on conflict (alert_key) do nothing\n  returning alert_key, level, title, details\n)\nselect * from ins",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        448,
+        0
+      ],
+      "id": "e2c9ab94-e535-4405-920e-515662b58568",
+      "name": "Find new problems (Execute a SQL query)",
+      "credentials": {
+        "postgres": {
+          "id": "gUFUCYtZs01Ea9Qg",
+          "name": "AA-S2L Supabase"
+        }
+      },
+      "notes": "Records a watchdog heartbeat, then looks for 6 kinds of problems: a lead with no first reply after first_reply_sla_minutes (5), a Needs Review lead nobody handled in 4 hours, an email that failed 3 times, an email stuck in \"sending\" for 10+ minutes, the Message Sender not running for 5+ minutes, and emails overdue by 10+ minutes. Each problem is saved once in alerts (unique alert_key), and only NEW problems are returned, so the team isn't spammed every 5 minutes."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "19605fb1-6436-48eb-93f5-d6ee2ea01772",
+              "leftValue": "={{ !!$json.alert_key }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        672,
+        0
+      ],
+      "id": "5e022ab5-84f1-4f04-857d-e261a437a48c",
+      "name": "Any? (If)",
+      "notes": "Continues only if new problems were found (each one has an alert_key). Most runs find nothing and stop here."
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $input.all().map((i) => i.json).filter((r) => r.alert_key);\nconst icon = (l) => (l === 'error' ? '🚨' : '⚠️');\nreturn [{ json: { text: '*Watchdog found ' + rows.length + ' new problem(s)*\\n' + rows.map((r) => icon(r.level) + ' *' + r.title + '*: ' + r.details).join('\\n') } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        912,
+        -16
+      ],
+      "id": "a3ad7199-d741-484f-ba79-c3e228079e8f",
+      "name": "Write one message (Code in JavaScript)",
+      "notes": "Combines all new problems into one Slack message (🚨 = error, ⚠️ = warning), instead of one message per problem."
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "={{ $('Load settings (Execute a SQL query)').first().json.slack_channel || '#aa-s2l-alerts' }}",
+          "mode": "name"
+        },
+        "text": "={{ $json.text }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "mrkdwn": true
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.7,
+      "position": [
+        1136,
+        -16
+      ],
+      "id": "85b67e5d-17ab-4996-bae0-3d0c33967498",
+      "name": "Alert: watchdog (Send a message)",
+      "webhookId": "d829a61f-903f-4881-9435-0beec9ef6e4e",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "slackApi": {
+          "id": "3xq6vaYnzMBrSlxc",
+          "name": "AA-S2L Slack"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "notes": "Posts the watchdog's list of new problems in the team's Slack channel."
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Load settings (Execute a SQL query)').first().json.alert_email }}",
+        "subject": "=[AA-S2L alert] {{ \"Alert: watchdog\" }}",
+        "message": "={{ '<pre style=\"font:14px/1.5 monospace;white-space:pre-wrap\">' + String( $json.text ).replace(/</g,'&lt;') + '</pre><p>Slack could not be reached, so this alert came by email.</p>' }}",
+        "options": {
+          "appendAttribution": false,
+          "senderName": "={{ $('Load settings (Execute a SQL query)').first().json.sender_name || 'Speed-to-Lead' }}"
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1392,
+        0
+      ],
+      "id": "748e0626-6b8c-40d7-9f2a-ed57becad4b3",
+      "name": "Alert: watchdog (email backup) - Send a message",
+      "webhookId": "687b34ae-a48d-4a9f-9e48-5ec9cc7fd3ea",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "iD9OFuXkiyHeVIxc",
+          "name": "AA-S2L Gmail"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Load settings (Execute a SQL query)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load settings (Execute a SQL query)": {
+      "main": [
+        [
+          {
+            "node": "Find new problems (Execute a SQL query)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find new problems (Execute a SQL query)": {
+      "main": [
+        [
+          {
+            "node": "Any? (If)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any? (If)": {
+      "main": [
+        [
+          {
+            "node": "Write one message (Code in JavaScript)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write one message (Code in JavaScript)": {
+      "main": [
+        [
+          {
+            "node": "Alert: watchdog (Send a message)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert: watchdog (Send a message)": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Alert: watchdog (email backup) - Send a message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timeSavedMode": "fixed",
+    "errorWorkflow": "NeSVaLGQET7BRaRt",
+    "timezone": "Asia/Beirut",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "versionId": "4d1179c6-1c82-437d-b08f-fe6d43ad00bc",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "c3005fb383106b154c0cabcf7e6068a406c213ecf488ca0f944eb6a0246db863"
+  },
+  "nodeGroups": [],
+  "id": "9d2FBMxjHJTgYoal",
+  "tags": []
+}

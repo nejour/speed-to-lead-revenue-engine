@@ -1,0 +1,898 @@
+{
+  "name": "AA-S2L-2 Booking Events-work-around",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "aa-s2l-booking",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ],
+      "id": "2c7f1052-441c-493c-a678-c9ae652e0642",
+      "name": "Booking webhook (Webhook)",
+      "webhookId": "b61cd2f9-88ed-4e3a-a5d5-e23b342e07ac",
+      "notes": "Receives a booking, reschedule, cancel, no-show or showed event from the GHL workflow \"AA-S2L Calendar → n8n\". The data includes the appointment id, contact id, email and our shared secret."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select * from app_settings",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        224,
+        0
+      ],
+      "id": "74dbf14c-a3c8-42e3-b35b-687b5c1642bf",
+      "name": "Load settings (Execute a SQL query)",
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "gUFUCYtZs01Ea9Qg",
+          "name": "AA-S2L Supabase"
+        }
+      },
+      "notes": "Reads all project settings from Supabase in one row: time zone, Slack channel, alert email, the GHL webhook secret (ghl_webhook_secret) and the GHL sync URL (ghl_sync_url)."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== from lib/util-work-around.mjs (tested in tests/) =====\n// Small helpers shared by every workflow. Plain JavaScript with no imports,\n// because n8n Code nodes cannot import files: scripts/build-workflows.mjs pastes\n// these functions into the Code nodes, so the tested code is the code that runs.\n\n// 53-bit string hash (cyrb53), run twice with different seeds -> 26 hex chars.\n// Used only to build dedupe keys, not for security.\nfunction hashText(str) {\n  const run = (seed) => {\n    let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;\n    for (let i = 0; i < str.length; i++) {\n      const ch = str.charCodeAt(i);\n      h1 = Math.imul(h1 ^ ch, 2654435761);\n      h2 = Math.imul(h2 ^ ch, 1597334677);\n    }\n    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);\n    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);\n    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, \"0\");\n  };\n  return run(1) + run(7).slice(0, 12);\n}\n\n// Trim, collapse spaces, drop control characters (Postgres rejects \\u0000), cap length.\nfunction cleanText(v, max = 500) {\n  if (v === undefined || v === null) return null;\n  if (Array.isArray(v)) v = v.join(\", \");\n  const s = String(v).replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]/g, \"\").replace(/[ \\t]+/g, \" \").trim();\n  if (!s) return null;\n  return s.length > max ? s.slice(0, max) : s;\n}\n\nfunction isEmail(s) {\n  return typeof s === \"string\" && /^[^\\s@<>()[\\],;:\"]+@[^\\s@<>()[\\],;:\"]+\\.[a-z]{2,}$/i.test(s);\n}\n\nfunction escapeHtml(s) {\n  return String(s ?? \"\").replace(/&/g, \"&amp;\").replace(/</g, \"&lt;\").replace(/>/g, \"&gt;\").replace(/\"/g, \"&quot;\").replace(/'/g, \"&#39;\");\n}\n\n// --- SQL literals --------------------------------------------------------\n// Every value that reaches SQL goes through one of these two functions.\n// Single quotes are doubled (standard_conforming_strings is on in Postgres,\n// so backslashes are plain characters). This is the only escaping path.\nfunction sqlText(v) {\n  if (v === undefined || v === null) return \"null\";\n  return \"'\" + String(v).replace(/\\u0000/g, \"\").replace(/'/g, \"''\") + \"'\";\n}\n\nfunction stripNul(v) {\n  if (typeof v === \"string\") return v.replace(/\\u0000/g, \"\");\n  if (Array.isArray(v)) return v.map(stripNul);\n  if (v && typeof v === \"object\") {\n    const o = {};\n    for (const [k, x] of Object.entries(v)) if (x !== undefined) o[k] = stripNul(x);\n    return o;\n  }\n  return v;\n}\n\nfunction sqlJson(obj) {\n  return sqlText(JSON.stringify(stripNul(obj ?? null))) + \"::jsonb\";\n}\n\nfunction addMinutes(date, minutes) {\n  return new Date(new Date(date).getTime() + minutes * 60000);\n}\n\nfunction toIso(d) {\n  if (d === undefined || d === null || d === \"\") return null;\n  const t = typeof d === \"number\" ? new Date(d < 1e12 ? d * 1000 : d) : new Date(d);\n  return isNaN(t.getTime()) ? null : t.toISOString();\n}\n\nfunction firstName(fullName) {\n  const n = cleanText(fullName, 120);\n  if (!n) return \"there\";\n  return n.split(\" \")[0];\n}\n\nfunction splitName(fullName) {\n  const n = cleanText(fullName, 120) || \"\";\n  const parts = n.split(\" \");\n  return { first: parts[0] || \"\", last: parts.slice(1).join(\" \") };\n}\n\n// GHL \"Webhook\" actions cannot send headers, so GHL sends a shared secret in its\n// custom data (key \"secret\") and n8n compares it with the ghl_webhook_secret\n// setting. Empty setting = no check.\nfunction ghlSecretOk(body, expected) {\n  if (!expected) return true;\n  const cd = (body && (body.customData || body.custom_data)) || {};\n  return String(cd.secret ?? \"\") === String(expected);\n}\n\n// Copy of a GHL webhook body without the secret, safe to store in the database.\nfunction withoutSecret(body) {\n  if (!body || typeof body !== \"object\") return body ?? null;\n  const out = { ...body };\n  for (const k of [\"customData\", \"custom_data\"]) if (out[k] && typeof out[k] === \"object\") { out[k] = { ...out[k] }; delete out[k].secret; }\n  return out;\n}\n\n\n// ===== from lib/messages.mjs (tested in tests/) =====\n// Every email the system can send, and when. One place to change wording or timing.\n\n\n// Pipeline stages in GoHighLevel (pipeline \"AA-Speed to Lead\"), in order.\nconst STAGES = {\n  needs_review: \"Needs Review\",\n  not_qualified: \"Not Qualified\",\n  qualified: \"Qualified - Link Sent\",\n  booked: \"Call Booked\",\n  rescheduled: \"Call Rescheduled\",\n  cancelled: \"Call Cancelled\",\n  no_show: \"No-Show\",\n  showed: \"Showed\",\n};\nconst STAGE_ORDER = Object.values(STAGES);\n\n// Timings in minutes. \"at\" = minutes after now; \"before\" = minutes before the call.\nconst PLANS = {\n  \"Qualified\":     [{ kind: \"booking_link\", at: 0 }, { kind: \"book_nudge_1\", at: 24 * 60 }, { kind: \"book_nudge_2\", at: 72 * 60 }],\n  \"Not Qualified\": [{ kind: \"polite_reply\", at: 0 }],\n  \"Needs Review\":  [{ kind: \"review_ack\", at: 0 }],\n  booked:          [{ kind: \"booking_confirm\", at: 0 }, { kind: \"reminder_24h\", before: 24 * 60 }, { kind: \"reminder_1h\", before: 60 }],\n  rescheduled:     [{ kind: \"reschedule_confirm\", at: 0 }, { kind: \"reminder_24h\", before: 24 * 60 }, { kind: \"reminder_1h\", before: 60 }],\n  cancelled:       [{ kind: \"cancel_rebook_1\", at: 0 }, { kind: \"cancel_rebook_2\", at: 48 * 60 }],\n  no_show:         [{ kind: \"noshow_rebook_1\", at: 10 }, { kind: \"noshow_rebook_2\", at: 24 * 60 }, { kind: \"noshow_rebook_3\", at: 72 * 60 }],\n  showed:          [],\n};\n\n// The first email a lead gets. Its send time is the \"first reply\" on the dashboard.\nconst FIRST_REPLY_KINDS = [\"booking_link\", \"polite_reply\", \"review_ack\"];\n\nfunction bookingLink(settings, lead) {\n  const base = settings.booking_url || \"\";\n  const { first, last } = splitName(lead.full_name);\n  const q = [[\"first_name\", first], [\"last_name\", last], [\"email\", lead.email], [\"phone\", lead.phone || \"\"]]\n    .filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join(\"&\");\n  return base + (q ? (base.includes(\"?\") ? \"&\" : \"?\") + q : \"\");\n}\n\nfunction formatCallTime(iso, tz) {\n  try {\n    return new Intl.DateTimeFormat(\"en-US\", {\n      weekday: \"long\", month: \"long\", day: \"numeric\", hour: \"numeric\", minute: \"2-digit\",\n      timeZone: tz || \"America/New_York\", timeZoneName: \"short\",\n    }).format(new Date(iso));\n  } catch {\n    return new Date(iso).toUTCString();\n  }\n}\n\nfunction wrap(lead, settings, paragraphs, cta) {\n  const p = paragraphs.map((t) => `<p>${t}</p>`).join(\"\");\n  const button = cta ? `<p><a href=\"${escapeHtml(cta.url)}\" style=\"display:inline-block;background:#14213a;color:#ffffff;padding:10px 18px;border-radius:6px;text-decoration:none;font-weight:600\">${escapeHtml(cta.label)}</a></p><p style=\"font-size:13px;color:#555\">Or copy this link: ${escapeHtml(cta.url)}</p>` : \"\";\n  return `<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#14213a\"><p>Hi ${escapeHtml(firstName(lead.full_name))},</p>${p}${button}<p>${escapeHtml(settings.sender_name || \"The team\")}<br>${escapeHtml(settings.agency_name || \"\")}</p></div>`;\n}\n\nfunction renderMessage(kind, { lead, settings, appt }) {\n  const agency = escapeHtml(settings.agency_name || \"our team\");\n  const link = { url: bookingLink(settings, lead), label: \"Pick a time for your call\" };\n  const when = appt ? escapeHtml(formatCallTime(appt.start_at, settings.timezone)) : \"\";\n  const company = lead.company ? ` at ${escapeHtml(lead.company)}` : \"\";\n  const T = {\n    booking_link: [\"Your strategy call with \" + (settings.agency_name || \"us\"), [\n      `Thanks for reaching out about growth${company}. From what you shared, it sounds like we can help.`,\n      \"The next step is a free 30-minute strategy call. Pick any time that suits you below.\",\n    ], link],\n    book_nudge_1: [\"Still keen to talk growth?\", [\n      \"Just checking you saw the link to book your free strategy call. It takes 10 seconds and the calendar shows live availability.\",\n    ], link],\n    book_nudge_2: [\"Last nudge from me\", [\n      \"I don't want to fill your inbox, so this is my last reminder. If growing your pipeline is still on your list, grab a time below and we'll come prepared with ideas for your business.\",\n    ], link],\n    polite_reply: [\"Thanks for getting in touch\", [\n      `Thank you for your interest in ${agency}. We read every request carefully.`,\n      \"Right now our programs are built for B2B companies with a dedicated monthly marketing budget, so we're probably not the best fit for you at this stage.\",\n      \"If things change, just reply to this email and we'll happily take another look.\",\n    ], null],\n    review_ack: [\"We got your request\", [\n      `Thanks for reaching out to ${agency}. A strategist is looking at your details now and will reply personally within one business day.`,\n    ], null],\n    booking_confirm: [\"Confirmed: your strategy call on \" + (appt ? formatCallTime(appt.start_at, settings.timezone) : \"\"), [\n      `You're booked in for <b>${when}</b>.`,\n      \"To make the 30 minutes count, have a rough idea of your current lead volume and monthly marketing budget. If you need to move the call, use the link in your calendar invite.\",\n    ], null],\n    reschedule_confirm: [\"Updated: your call is now on \" + (appt ? formatCallTime(appt.start_at, settings.timezone) : \"\"), [\n      `No problem, your call has moved to <b>${when}</b>. Your earlier reminders are cancelled and you'll get new ones for this time.`,\n    ], null],\n    reminder_24h: [\"Tomorrow: your strategy call\", [`A quick reminder that we're speaking <b>${when}</b>. See you then!`], null],\n    reminder_1h: [\"In 1 hour: your strategy call\", [`We're speaking in about an hour (<b>${when}</b>). The meeting link is in your calendar invite.`], null],\n    cancel_rebook_1: [\"Sorry we won't speak this time\", [\n      \"Your call has been cancelled. If you'd still like to talk, you can pick a new time below whenever suits you.\",\n    ], link],\n    cancel_rebook_2: [\"Want to pick a new time?\", [\"Just making sure you have the link if you'd like to rebook your strategy call.\"], link],\n    noshow_rebook_1: [\"We missed you today\", [\n      \"We were ready for our call but couldn't connect. No worries, these things happen. Pick a new time below.\",\n    ], link],\n    noshow_rebook_2: [\"Shall we try again?\", [\"Your spot is still open. Choose a time that works better for you.\"], link],\n    noshow_rebook_3: [\"Closing the loop\", [\n      \"This is my last message about the call. If now isn't the right time, no problem. The link below stays open if you change your mind.\",\n    ], link],\n  };\n  const t = T[kind];\n  if (!t) throw new Error(`No email template for \"${kind}\"`);\n  return { subject: t[0], body_html: wrap(lead, settings, t[1], t[2]) };\n}\n\n// Messages a lead should get right after qualification.\nfunction planLeadMessages(lead, qualification, settings, now) {\n  return (PLANS[qualification] || []).map((step) => ({\n    kind: step.kind,\n    dedupe_key: `lead:${lead.id}:${step.kind}`,\n    appointment_id: null,\n    appt_version: null,\n    to_email: lead.email,\n    send_at: addMinutes(now, step.at).toISOString(),\n    ...renderMessage(step.kind, { lead, settings }),\n  }));\n}\n\n// Messages after an appointment change. Reminders that would already be in the\n// past (or within 2 minutes) are skipped.\nfunction planAppointmentMessages(action, lead, appt, settings, now) {\n  const out = [];\n  for (const step of PLANS[action] || []) {\n    const sendAt = step.before !== undefined ? addMinutes(appt.start_at, -step.before) : addMinutes(now, step.at);\n    if (step.before !== undefined && sendAt.getTime() < new Date(now).getTime() + 2 * 60000) continue;\n    out.push({\n      kind: step.kind,\n      dedupe_key: `appt:${appt.id}:v${appt.version}:${step.kind}`,\n      appointment_id: appt.id,\n      appt_version: appt.version,\n      to_email: lead.email,\n      send_at: sendAt.toISOString(),\n      ...renderMessage(step.kind, { lead, settings, appt }),\n    });\n  }\n  return out;\n}\n\n\n// ===== from lib/appointments.mjs (tested in tests/) =====\n// Booking events from the GoHighLevel calendar.\n// GHL tells us \"something happened to appointment X\". We then read the real\n// appointment from the GHL API and compare it with what we stored, so the\n// decision never depends on the order or the number of webhook copies.\n\n\nconst STATUS_MAP = {\n  new: \"booked\", confirmed: \"booked\", booked: \"booked\", rescheduled: \"booked\",\n  cancelled: \"cancelled\", canceled: \"cancelled\", invalid: \"cancelled\",\n  noshow: \"no_show\", no_show: \"no_show\", \"no-show\": \"no_show\",\n  showed: \"showed\", show: \"showed\", completed: \"showed\",\n};\n\nfunction normalizeApptStatus(s) {\n  const k = String(s || \"\").trim().toLowerCase().replace(/\\s+/g, \"\");\n  return STATUS_MAP[k] || null;\n}\n\n// The GHL workflow \"Webhook\" action sends contact fields at the top, the\n// appointment under \"calendar\", and anything we add under \"customData\".\nfunction normalizeAppointmentWebhook(body) {\n  const b = body || {};\n  const cd = b.customData || b.custom_data || {};\n  const cal = b.calendar || b.appointment || {};\n  const out = {\n    appointment_id: cleanText(cd.appointment_id || b.appointment_id || cal.appointmentId || cal.appointment_id || cal.id, 100),\n    contact_id: cleanText(cd.contact_id || b.contact_id || b.contactId || cal.contactId, 100),\n    email: (cleanText(cd.email || b.email || b.contact?.email, 200) || \"\").toLowerCase() || null,\n    status_hint: normalizeApptStatus(cd.status || cal.appoinmentStatus || cal.appointmentStatus || cal.status || b.status),\n    start_hint: toIso(cd.start_time || cal.startTime || cal.start_time || b.start_time),\n  };\n  const errors = [];\n  if (!out.appointment_id) errors.push(\"no appointment id in the webhook\");\n  return { ok: errors.length === 0, errors, ...out };\n}\n\n// Response of GET /calendars/events/appointments/{id}. Falls back to the\n// webhook's own values if the API call failed.\nfunction normalizeGhlAppointment(apiResponse, hint) {\n  const a = (apiResponse && (apiResponse.appointment || apiResponse.event)) || (apiResponse && apiResponse.id ? apiResponse : null);\n  const fromApi = !!(a && a.id && !apiResponse.error);\n  const appt = {\n    id: fromApi ? a.id : hint.appointment_id,\n    contact_id: (fromApi && a.contactId) || hint.contact_id,\n    status: fromApi ? normalizeApptStatus(a.appointmentStatus || a.appoinmentStatus || a.status) : hint.status_hint,\n    start_at: fromApi ? toIso(a.startTime) : hint.start_hint,\n    updated: fromApi ? cleanText(a.dateUpdated || a.updatedAt, 60) : null,\n    verified: fromApi,\n  };\n  const errors = [];\n  const apiErr = apiResponse && apiResponse.error ? JSON.stringify(apiResponse.error) : \"\";\n  if (!fromApi && /\\b(404|not found)\\b/i.test(apiErr)) {\n    errors.push(`GoHighLevel has no appointment ${hint.appointment_id}, so this webhook was ignored`);\n    return { ok: false, errors, event_key: `appt:missing:${hint.appointment_id}`, appt };\n  }\n  if (!appt.status) errors.push(\"could not tell the appointment status\");\n  if (!appt.start_at) errors.push(\"could not tell the appointment time\");\n  const event_key = `appt:${appt.id}:${appt.status}:${appt.start_at}:${appt.updated ? hashText(appt.updated) : \"-\"}`;\n  return { ok: errors.length === 0, errors, event_key, appt };\n}\n\nconst sameMinute = (a, b) => Math.floor(new Date(a).getTime() / 60000) === Math.floor(new Date(b).getTime() / 60000);\n\n// lead: leads row, current: stored appointment (or null), otherActive: other\n// booked/rescheduled appointments of this lead, incoming: normalized appt.\n// Returns a plan, or { action: 'ignore', why }.\nfunction decideAppointment({ lead, current, otherActive = [], incoming, settings, now }) {\n  const ignore = (why) => ({ action: \"ignore\", why });\n  let action;\n  const cur = current && current.status;\n  switch (incoming.status) {\n    case \"booked\":\n      if (!current) action = otherActive.length ? \"rescheduled\" : \"booked\";\n      else if (cur === \"booked\" || cur === \"rescheduled\") {\n        if (sameMinute(current.start_at, incoming.start_at)) return ignore(\"same booking, nothing changed\");\n        action = \"rescheduled\";\n      } else if (cur === \"showed\") return ignore(\"call already marked as showed\");\n      else action = \"booked\"; // re-booked after cancel / no-show\n      break;\n    case \"cancelled\":\n      if (cur === \"cancelled\") return ignore(\"already cancelled\");\n      if (cur === \"showed\") return ignore(\"call already marked as showed\");\n      action = \"cancelled\"; break;\n    case \"no_show\":\n      if (cur === \"no_show\") return ignore(\"already marked as no-show\");\n      action = \"no_show\"; break;\n    case \"showed\":\n      if (cur === \"showed\") return ignore(\"already marked as showed\");\n      action = \"showed\"; break;\n    default:\n      return ignore(`unknown status ${incoming.status}`);\n  }\n\n  const version = (current?.version || 0) + 1;\n  const appt = { id: incoming.id, start_at: incoming.start_at, version };\n  const storedStatus = action; // booked | rescheduled | cancelled | no_show | showed\n  const messages = lead.automation_paused ? [] : planAppointmentMessages(action, lead, appt, settings, now);\n  const label = { booked: \"Call booked\", rescheduled: \"Call rescheduled\", cancelled: \"Call cancelled\", no_show: \"No-show\", showed: \"Showed up\" }[action];\n  return {\n    action,\n    appointment: { id: appt.id, lead_id: lead.id, status: storedStatus, start_at: appt.start_at, version },\n    replace_ids: !current && action === \"rescheduled\" ? otherActive.map((a) => a.id) : [],\n    stage: STAGES[action],\n    messages,\n    keep_keys: messages.map((m) => m.dedupe_key),\n    activity: `${label} (${new Date(appt.start_at).toISOString().slice(0, 16).replace(\"T\", \" \")} UTC)` +\n      (lead.automation_paused ? \", no emails because a person has taken over\" : `, ${messages.length} email(s) scheduled`),\n  };\n}\n\n\n// ===== this step =====\nconst req = $('Booking webhook (Webhook)').first().json;\nconst s = $('Load settings (Execute a SQL query)').first().json;\nconst r = normalizeAppointmentWebhook(req.body);\nif (!ghlSecretOk(req.body, s.ghl_webhook_secret)) { r.ok = false; r.errors = [...r.errors, 'wrong or missing \"secret\" in the GHL webhook custom data']; }\nreturn [{ json: { ...r, raw: withoutSecret(req.body) } }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ],
+      "id": "8dfae4ee-a296-468f-9668-6b093136cd48",
+      "name": "Read booking webhook (Code in JavaScript)",
+      "notes": "Reads what GHL sent about the booking: appointment id, contact id, email, status (booked / cancelled / no-show / showed) and start time. It also checks the secret: the \"secret\" GHL sent must match ghl_webhook_secret in Supabase. If the secret is wrong or there is no appointment id, it sets ok = false and writes the reason in \"errors\". The secret is then removed, so it is never stored."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "366dc4cc-f799-4a56-958c-1a20c58ac323",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        672,
+        0
+      ],
+      "id": "3368a612-7424-4a36-be6b-bd0fb5393760",
+      "name": "Has an appointment id? (If)",
+      "notes": "Here are the notes for nodes 3 and 4. Paste each one into the node's **Settings → Notes** and turn on **Display Note in Flow**.\n\n**Node 3: Read booking webhook**\n> Reads what GHL sent about the booking: appointment id, contact id, email, status (booked / cancelled / no-show / showed) and start time. It also checks the secret: the \"secret\" GHL sent must match ghl_webhook_secret in Supabase. If the secret is wrong or there is no appointment id, it sets ok = false and writes the reason in \"errors\". The secret is then removed, so it is never stored.\n\n**Node 4: Has an appointment id?**\n> Checks the result of node 3. true (ok = true): the call really came from our GHL and has an appointment id → continue. false (ok = false): wrong secret or no appointment id → answer GHL \"rejected\" and alert the team."
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { code: 400, body: { status: 'rejected', errors: $json.errors } } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        96
+      ],
+      "id": "7d996eb9-bf88-458b-9067-40f0cb11ff8d",
+      "name": "Answer: rejected (Code in JavaScript)",
+      "notes": "Sends the 400 \"rejected\" answer back to GHL, so GHL's execution log shows the call was refused and why."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": "={{ $json.code }}"
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1120,
+        96
+      ],
+      "id": "b3b7118b-f9d2-40f0-a562-294c1e577a2b",
+      "name": "Answer GHL - rejected (Respond to Webhook)",
+      "notes": "Sends the 400 \"rejected\" answer back to GHL, so GHL's execution log shows the call was refused and why."
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "={{ $('Load settings (Execute a SQL query)').first().json.slack_channel || '#aa-s2l-alerts' }}",
+          "mode": "name"
+        },
+        "text": "={{ '⚠️ A booking webhook could not be used: ' + ($json.errors || $('Read booking webhook (Code in JavaScript)').first().json.errors || []).join('; ') + '\\nCheck the GHL workflow AA-S2L Calendar → n8n.' }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "mrkdwn": true
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.7,
+      "position": [
+        1472,
+        208
+      ],
+      "id": "3a7806c5-9f62-4ec8-8582-114b02a25762",
+      "name": "Alert: bad booking webhook (Send a message)",
+      "webhookId": "d8962aed-b0e2-40c6-8da5-eaf64feabc9f",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2,
+      "credentials": {
+        "slackApi": {
+          "id": "3xq6vaYnzMBrSlxc",
+          "name": "AA-S2L Slack"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Load settings (Execute a SQL query)').first().json.alert_email }}",
+        "subject": "=[AA-S2L alert] {{ \"Alert: bad booking webhook\" }}",
+        "message": "={{ '<pre style=\"font:14px/1.5 monospace;white-space:pre-wrap\">' + String( '⚠️ A booking webhook could not be used: ' + ($json.errors || $('Read booking webhook (Code in JavaScript)').first().json.errors || []).join('; ') + '\\nCheck the GHL workflow AA-S2L Calendar → n8n.' ).replace(/</g,'&lt;') + '</pre><p>Slack could not be reached, so this alert came by email.</p>' }}",
+        "options": {
+          "appendAttribution": false,
+          "senderName": "={{ $('Load settings (Execute a SQL query)').first().json.sender_name || 'Speed-to-Lead' }}"
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1776,
+        224
+      ],
+      "id": "a1cc512f-485a-4f96-944f-ef404cfd6cda",
+      "name": "Alert: bad booking webhook (email backup) - Send a message",
+      "webhookId": "05877b3e-93e5-4a0a-8ea3-ef6c68a4f501",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "iD9OFuXkiyHeVIxc",
+          "name": "AA-S2L Gmail"
+        }
+      },
+      "notes": "Backup: if Slack fails (down, wrong token, wrong channel), the same alert is sent by email to alert_email, so the team still finds out."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== from lib/util-work-around.mjs (tested in tests/) =====\n// Small helpers shared by every workflow. Plain JavaScript with no imports,\n// because n8n Code nodes cannot import files: scripts/build-workflows.mjs pastes\n// these functions into the Code nodes, so the tested code is the code that runs.\n\n// 53-bit string hash (cyrb53), run twice with different seeds -> 26 hex chars.\n// Used only to build dedupe keys, not for security.\nfunction hashText(str) {\n  const run = (seed) => {\n    let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;\n    for (let i = 0; i < str.length; i++) {\n      const ch = str.charCodeAt(i);\n      h1 = Math.imul(h1 ^ ch, 2654435761);\n      h2 = Math.imul(h2 ^ ch, 1597334677);\n    }\n    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);\n    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);\n    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, \"0\");\n  };\n  return run(1) + run(7).slice(0, 12);\n}\n\n// Trim, collapse spaces, drop control characters (Postgres rejects \\u0000), cap length.\nfunction cleanText(v, max = 500) {\n  if (v === undefined || v === null) return null;\n  if (Array.isArray(v)) v = v.join(\", \");\n  const s = String(v).replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]/g, \"\").replace(/[ \\t]+/g, \" \").trim();\n  if (!s) return null;\n  return s.length > max ? s.slice(0, max) : s;\n}\n\nfunction isEmail(s) {\n  return typeof s === \"string\" && /^[^\\s@<>()[\\],;:\"]+@[^\\s@<>()[\\],;:\"]+\\.[a-z]{2,}$/i.test(s);\n}\n\nfunction escapeHtml(s) {\n  return String(s ?? \"\").replace(/&/g, \"&amp;\").replace(/</g, \"&lt;\").replace(/>/g, \"&gt;\").replace(/\"/g, \"&quot;\").replace(/'/g, \"&#39;\");\n}\n\n// --- SQL literals --------------------------------------------------------\n// Every value that reaches SQL goes through one of these two functions.\n// Single quotes are doubled (standard_conforming_strings is on in Postgres,\n// so backslashes are plain characters). This is the only escaping path.\nfunction sqlText(v) {\n  if (v === undefined || v === null) return \"null\";\n  return \"'\" + String(v).replace(/\\u0000/g, \"\").replace(/'/g, \"''\") + \"'\";\n}\n\nfunction stripNul(v) {\n  if (typeof v === \"string\") return v.replace(/\\u0000/g, \"\");\n  if (Array.isArray(v)) return v.map(stripNul);\n  if (v && typeof v === \"object\") {\n    const o = {};\n    for (const [k, x] of Object.entries(v)) if (x !== undefined) o[k] = stripNul(x);\n    return o;\n  }\n  return v;\n}\n\nfunction sqlJson(obj) {\n  return sqlText(JSON.stringify(stripNul(obj ?? null))) + \"::jsonb\";\n}\n\nfunction addMinutes(date, minutes) {\n  return new Date(new Date(date).getTime() + minutes * 60000);\n}\n\nfunction toIso(d) {\n  if (d === undefined || d === null || d === \"\") return null;\n  const t = typeof d === \"number\" ? new Date(d < 1e12 ? d * 1000 : d) : new Date(d);\n  return isNaN(t.getTime()) ? null : t.toISOString();\n}\n\nfunction firstName(fullName) {\n  const n = cleanText(fullName, 120);\n  if (!n) return \"there\";\n  return n.split(\" \")[0];\n}\n\nfunction splitName(fullName) {\n  const n = cleanText(fullName, 120) || \"\";\n  const parts = n.split(\" \");\n  return { first: parts[0] || \"\", last: parts.slice(1).join(\" \") };\n}\n\n// GHL \"Webhook\" actions cannot send headers, so GHL sends a shared secret in its\n// custom data (key \"secret\") and n8n compares it with the ghl_webhook_secret\n// setting. Empty setting = no check.\nfunction ghlSecretOk(body, expected) {\n  if (!expected) return true;\n  const cd = (body && (body.customData || body.custom_data)) || {};\n  return String(cd.secret ?? \"\") === String(expected);\n}\n\n// Copy of a GHL webhook body without the secret, safe to store in the database.\nfunction withoutSecret(body) {\n  if (!body || typeof body !== \"object\") return body ?? null;\n  const out = { ...body };\n  for (const k of [\"customData\", \"custom_data\"]) if (out[k] && typeof out[k] === \"object\") { out[k] = { ...out[k] }; delete out[k].secret; }\n  return out;\n}\n\n\n// ===== from lib/messages.mjs (tested in tests/) =====\n// Every email the system can send, and when. One place to change wording or timing.\n\n\n// Pipeline stages in GoHighLevel (pipeline \"AA-Speed to Lead\"), in order.\nconst STAGES = {\n  needs_review: \"Needs Review\",\n  not_qualified: \"Not Qualified\",\n  qualified: \"Qualified - Link Sent\",\n  booked: \"Call Booked\",\n  rescheduled: \"Call Rescheduled\",\n  cancelled: \"Call Cancelled\",\n  no_show: \"No-Show\",\n  showed: \"Showed\",\n};\nconst STAGE_ORDER = Object.values(STAGES);\n\n// Timings in minutes. \"at\" = minutes after now; \"before\" = minutes before the call.\nconst PLANS = {\n  \"Qualified\":     [{ kind: \"booking_link\", at: 0 }, { kind: \"book_nudge_1\", at: 24 * 60 }, { kind: \"book_nudge_2\", at: 72 * 60 }],\n  \"Not Qualified\": [{ kind: \"polite_reply\", at: 0 }],\n  \"Needs Review\":  [{ kind: \"review_ack\", at: 0 }],\n  booked:          [{ kind: \"booking_confirm\", at: 0 }, { kind: \"reminder_24h\", before: 24 * 60 }, { kind: \"reminder_1h\", before: 60 }],\n  rescheduled:     [{ kind: \"reschedule_confirm\", at: 0 }, { kind: \"reminder_24h\", before: 24 * 60 }, { kind: \"reminder_1h\", before: 60 }],\n  cancelled:       [{ kind: \"cancel_rebook_1\", at: 0 }, { kind: \"cancel_rebook_2\", at: 48 * 60 }],\n  no_show:         [{ kind: \"noshow_rebook_1\", at: 10 }, { kind: \"noshow_rebook_2\", at: 24 * 60 }, { kind: \"noshow_rebook_3\", at: 72 * 60 }],\n  showed:          [],\n};\n\n// The first email a lead gets. Its send time is the \"first reply\" on the dashboard.\nconst FIRST_REPLY_KINDS = [\"booking_link\", \"polite_reply\", \"review_ack\"];\n\nfunction bookingLink(settings, lead) {\n  const base = settings.booking_url || \"\";\n  const { first, last } = splitName(lead.full_name);\n  const q = [[\"first_name\", first], [\"last_name\", last], [\"email\", lead.email], [\"phone\", lead.phone || \"\"]]\n    .filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join(\"&\");\n  return base + (q ? (base.includes(\"?\") ? \"&\" : \"?\") + q : \"\");\n}\n\nfunction formatCallTime(iso, tz) {\n  try {\n    return new Intl.DateTimeFormat(\"en-US\", {\n      weekday: \"long\", month: \"long\", day: \"numeric\", hour: \"numeric\", minute: \"2-digit\",\n      timeZone: tz || \"America/New_York\", timeZoneName: \"short\",\n    }).format(new Date(iso));\n  } catch {\n    return new Date(iso).toUTCString();\n  }\n}\n\nfunction wrap(lead, settings, paragraphs, cta) {\n  const p = paragraphs.map((t) => `<p>${t}</p>`).join(\"\");\n  const button = cta ? `<p><a href=\"${escapeHtml(cta.url)}\" style=\"display:inline-block;background:#14213a;color:#ffffff;padding:10px 18px;border-radius:6px;text-decoration:none;font-weight:600\">${escapeHtml(cta.label)}</a></p><p style=\"font-size:13px;color:#555\">Or copy this link: ${escapeHtml(cta.url)}</p>` : \"\";\n  return `<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#14213a\"><p>Hi ${escapeHtml(firstName(lead.full_name))},</p>${p}${button}<p>${escapeHtml(settings.sender_name || \"The team\")}<br>${escapeHtml(settings.agency_name || \"\")}</p></div>`;\n}\n\nfunction renderMessage(kind, { lead, settings, appt }) {\n  const agency = escapeHtml(settings.agency_name || \"our team\");\n  const link = { url: bookingLink(settings, lead), label: \"Pick a time for your call\" };\n  const when = appt ? escapeHtml(formatCallTime(appt.start_at, settings.timezone)) : \"\";\n  const company = lead.company ? ` at ${escapeHtml(lead.company)}` : \"\";\n  const T = {\n    booking_link: [\"Your strategy call with \" + (settings.agency_name || \"us\"), [\n      `Thanks for reaching out about growth${company}. From what you shared, it sounds like we can help.`,\n      \"The next step is a free 30-minute strategy call. Pick any time that suits you below.\",\n    ], link],\n    book_nudge_1: [\"Still keen to talk growth?\", [\n      \"Just checking you saw the link to book your free strategy call. It takes 10 seconds and the calendar shows live availability.\",\n    ], link],\n    book_nudge_2: [\"Last nudge from me\", [\n      \"I don't want to fill your inbox, so this is my last reminder. If growing your pipeline is still on your list, grab a time below and we'll come prepared with ideas for your business.\",\n    ], link],\n    polite_reply: [\"Thanks for getting in touch\", [\n      `Thank you for your interest in ${agency}. We read every request carefully.`,\n      \"Right now our programs are built for B2B companies with a dedicated monthly marketing budget, so we're probably not the best fit for you at this stage.\",\n      \"If things change, just reply to this email and we'll happily take another look.\",\n    ], null],\n    review_ack: [\"We got your request\", [\n      `Thanks for reaching out to ${agency}. A strategist is looking at your details now and will reply personally within one business day.`,\n    ], null],\n    booking_confirm: [\"Confirmed: your strategy call on \" + (appt ? formatCallTime(appt.start_at, settings.timezone) : \"\"), [\n      `You're booked in for <b>${when}</b>.`,\n      \"To make the 30 minutes count, have a rough idea of your current lead volume and monthly marketing budget. If you need to move the call, use the link in your calendar invite.\",\n    ], null],\n    reschedule_confirm: [\"Updated: your call is now on \" + (appt ? formatCallTime(appt.start_at, settings.timezone) : \"\"), [\n      `No problem, your call has moved to <b>${when}</b>. Your earlier reminders are cancelled and you'll get new ones for this time.`,\n    ], null],\n    reminder_24h: [\"Tomorrow: your strategy call\", [`A quick reminder that we're speaking <b>${when}</b>. See you then!`], null],\n    reminder_1h: [\"In 1 hour: your strategy call\", [`We're speaking in about an hour (<b>${when}</b>). The meeting link is in your calendar invite.`], null],\n    cancel_rebook_1: [\"Sorry we won't speak this time\", [\n      \"Your call has been cancelled. If you'd still like to talk, you can pick a new time below whenever suits you.\",\n    ], link],\n    cancel_rebook_2: [\"Want to pick a new time?\", [\"Just making sure you have the link if you'd like to rebook your strategy call.\"], link],\n    noshow_rebook_1: [\"We missed you today\", [\n      \"We were ready for our call but couldn't connect. No worries, these things happen. Pick a new time below.\",\n    ], link],\n    noshow_rebook_2: [\"Shall we try again?\", [\"Your spot is still open. Choose a time that works better for you.\"], link],\n    noshow_rebook_3: [\"Closing the loop\", [\n      \"This is my last message about the call. If now isn't the right time, no problem. The link below stays open if you change your mind.\",\n    ], link],\n  };\n  const t = T[kind];\n  if (!t) throw new Error(`No email template for \"${kind}\"`);\n  return { subject: t[0], body_html: wrap(lead, settings, t[1], t[2]) };\n}\n\n// Messages a lead should get right after qualification.\nfunction planLeadMessages(lead, qualification, settings, now) {\n  return (PLANS[qualification] || []).map((step) => ({\n    kind: step.kind,\n    dedupe_key: `lead:${lead.id}:${step.kind}`,\n    appointment_id: null,\n    appt_version: null,\n    to_email: lead.email,\n    send_at: addMinutes(now, step.at).toISOString(),\n    ...renderMessage(step.kind, { lead, settings }),\n  }));\n}\n\n// Messages after an appointment change. Reminders that would already be in the\n// past (or within 2 minutes) are skipped.\nfunction planAppointmentMessages(action, lead, appt, settings, now) {\n  const out = [];\n  for (const step of PLANS[action] || []) {\n    const sendAt = step.before !== undefined ? addMinutes(appt.start_at, -step.before) : addMinutes(now, step.at);\n    if (step.before !== undefined && sendAt.getTime() < new Date(now).getTime() + 2 * 60000) continue;\n    out.push({\n      kind: step.kind,\n      dedupe_key: `appt:${appt.id}:v${appt.version}:${step.kind}`,\n      appointment_id: appt.id,\n      appt_version: appt.version,\n      to_email: lead.email,\n      send_at: sendAt.toISOString(),\n      ...renderMessage(step.kind, { lead, settings, appt }),\n    });\n  }\n  return out;\n}\n\n\n// ===== from lib/appointments.mjs (tested in tests/) =====\n// Booking events from the GoHighLevel calendar.\n// GHL tells us \"something happened to appointment X\". We then read the real\n// appointment from the GHL API and compare it with what we stored, so the\n// decision never depends on the order or the number of webhook copies.\n\n\nconst STATUS_MAP = {\n  new: \"booked\", confirmed: \"booked\", booked: \"booked\", rescheduled: \"booked\",\n  cancelled: \"cancelled\", canceled: \"cancelled\", invalid: \"cancelled\",\n  noshow: \"no_show\", no_show: \"no_show\", \"no-show\": \"no_show\",\n  showed: \"showed\", show: \"showed\", completed: \"showed\",\n};\n\nfunction normalizeApptStatus(s) {\n  const k = String(s || \"\").trim().toLowerCase().replace(/\\s+/g, \"\");\n  return STATUS_MAP[k] || null;\n}\n\n// The GHL workflow \"Webhook\" action sends contact fields at the top, the\n// appointment under \"calendar\", and anything we add under \"customData\".\nfunction normalizeAppointmentWebhook(body) {\n  const b = body || {};\n  const cd = b.customData || b.custom_data || {};\n  const cal = b.calendar || b.appointment || {};\n  const out = {\n    appointment_id: cleanText(cd.appointment_id || b.appointment_id || cal.appointmentId || cal.appointment_id || cal.id, 100),\n    contact_id: cleanText(cd.contact_id || b.contact_id || b.contactId || cal.contactId, 100),\n    email: (cleanText(cd.email || b.email || b.contact?.email, 200) || \"\").toLowerCase() || null,\n    status_hint: normalizeApptStatus(cd.status || cal.appoinmentStatus || cal.appointmentStatus || cal.status || b.status),\n    start_hint: toIso(cd.start_time || cal.startTime || cal.start_time || b.start_time),\n  };\n  const errors = [];\n  if (!out.appointment_id) errors.push(\"no appointment id in the webhook\");\n  return { ok: errors.length === 0, errors, ...out };\n}\n\n// Response of GET /calendars/events/appointments/{id}. Falls back to the\n// webhook's own values if the API call failed.\nfunction normalizeGhlAppointment(apiResponse, hint) {\n  const a = (apiResponse && (apiResponse.appointment || apiResponse.event)) || (apiResponse && apiResponse.id ? apiResponse : null);\n  const fromApi = !!(a && a.id && !apiResponse.error);\n  const appt = {\n    id: fromApi ? a.id : hint.appointment_id,\n    contact_id: (fromApi && a.contactId) || hint.contact_id,\n    status: fromApi ? normalizeApptStatus(a.appointmentStatus || a.appoinmentStatus || a.status) : hint.status_hint,\n    start_at: fromApi ? toIso(a.startTime) : hint.start_hint,\n    updated: fromApi ? cleanText(a.dateUpdated || a.updatedAt, 60) : null,\n    verified: fromApi,\n  };\n  const errors = [];\n  const apiErr = apiResponse && apiResponse.error ? JSON.stringify(apiResponse.error) : \"\";\n  if (!fromApi && /\\b(404|not found)\\b/i.test(apiErr)) {\n    errors.push(`GoHighLevel has no appointment ${hint.appointment_id}, so this webhook was ignored`);\n    return { ok: false, errors, event_key: `appt:missing:${hint.appointment_id}`, appt };\n  }\n  if (!appt.status) errors.push(\"could not tell the appointment status\");\n  if (!appt.start_at) errors.push(\"could not tell the appointment time\");\n  const event_key = `appt:${appt.id}:${appt.status}:${appt.start_at}:${appt.updated ? hashText(appt.updated) : \"-\"}`;\n  return { ok: errors.length === 0, errors, event_key, appt };\n}\n\nconst sameMinute = (a, b) => Math.floor(new Date(a).getTime() / 60000) === Math.floor(new Date(b).getTime() / 60000);\n\n// lead: leads row, current: stored appointment (or null), otherActive: other\n// booked/rescheduled appointments of this lead, incoming: normalized appt.\n// Returns a plan, or { action: 'ignore', why }.\nfunction decideAppointment({ lead, current, otherActive = [], incoming, settings, now }) {\n  const ignore = (why) => ({ action: \"ignore\", why });\n  let action;\n  const cur = current && current.status;\n  switch (incoming.status) {\n    case \"booked\":\n      if (!current) action = otherActive.length ? \"rescheduled\" : \"booked\";\n      else if (cur === \"booked\" || cur === \"rescheduled\") {\n        if (sameMinute(current.start_at, incoming.start_at)) return ignore(\"same booking, nothing changed\");\n        action = \"rescheduled\";\n      } else if (cur === \"showed\") return ignore(\"call already marked as showed\");\n      else action = \"booked\"; // re-booked after cancel / no-show\n      break;\n    case \"cancelled\":\n      if (cur === \"cancelled\") return ignore(\"already cancelled\");\n      if (cur === \"showed\") return ignore(\"call already marked as showed\");\n      action = \"cancelled\"; break;\n    case \"no_show\":\n      if (cur === \"no_show\") return ignore(\"already marked as no-show\");\n      action = \"no_show\"; break;\n    case \"showed\":\n      if (cur === \"showed\") return ignore(\"already marked as showed\");\n      action = \"showed\"; break;\n    default:\n      return ignore(`unknown status ${incoming.status}`);\n  }\n\n  const version = (current?.version || 0) + 1;\n  const appt = { id: incoming.id, start_at: incoming.start_at, version };\n  const storedStatus = action; // booked | rescheduled | cancelled | no_show | showed\n  const messages = lead.automation_paused ? [] : planAppointmentMessages(action, lead, appt, settings, now);\n  const label = { booked: \"Call booked\", rescheduled: \"Call rescheduled\", cancelled: \"Call cancelled\", no_show: \"No-show\", showed: \"Showed up\" }[action];\n  return {\n    action,\n    appointment: { id: appt.id, lead_id: lead.id, status: storedStatus, start_at: appt.start_at, version },\n    replace_ids: !current && action === \"rescheduled\" ? otherActive.map((a) => a.id) : [],\n    stage: STAGES[action],\n    messages,\n    keep_keys: messages.map((m) => m.dedupe_key),\n    activity: `${label} (${new Date(appt.start_at).toISOString().slice(0, 16).replace(\"T\", \" \")} UTC)` +\n      (lead.automation_paused ? \", no emails because a person has taken over\" : `, ${messages.length} email(s) scheduled`),\n  };\n}\n\n\n// ===== from lib/sql-work-around.mjs (tested in tests/) =====\n// Every SQL statement the n8n workflows run. Each function returns one SQL\n// string; the n8n Postgres node runs it as-is ({{ $json.sql }}).\n// All values enter through sqlJson()/sqlText(), never by string pasting.\n\n\nconst SQL_SETTINGS = \"select * from app_settings\";\n\n// Store an incoming event once. is_new = false for the 2nd, 3rd... copy.\nfunction sqlRecordEvent(eventKey, kind, payload) {\n  return `insert into events (event_key, kind, payload)\nvalues (${sqlText(eventKey)}, ${sqlText(kind)}, ${sqlJson(payload)})\non conflict (event_key) do update set times_seen = events.times_seen + 1, last_seen_at = now()\nreturning event_key, (xmax = 0) as is_new, times_seen`;\n}\n\n// One lead per email. A repeat opt-in only bumps the counters.\nfunction sqlUpsertLead(lead, eventKey) {\n  return `with p as (select ${sqlJson(lead)} as j),\nins as (\n  insert into leads (email, full_name, phone, company, job_title, company_size, monthly_budget, website, message,\n                     source, source_detail, opted_in_at, last_opt_in_at)\n  select j->>'email', j->>'full_name', j->>'phone', j->>'company', j->>'job_title', j->>'company_size',\n         j->>'monthly_budget', j->>'website', j->>'message', j->>'source', j->>'source_detail',\n         (j->>'opted_in_at')::timestamptz, now()\n  from p\n  on conflict (email) do update\n    set last_opt_in_at = now(), opt_in_count = leads.opt_in_count + 1, updated_at = now()\n  returning leads.*, (xmax = 0) as is_new\n),\nev as (update events set lead_id = (select id from ins) where event_key = ${sqlText(eventKey)}),\nact as (\n  insert into activity (lead_id, what)\n  select ins.id, case when ins.is_new then 'Opted in from ' || ins.source\n                      else 'Opted in again from ' || (select j->>'source' from p) || ', no new emails' end\n  from ins\n)\nselect id, email, full_name, phone, company, job_title, company_size, monthly_budget, website, message,\n       source, source_detail, opted_in_at, is_new, automation_paused, qualification, ghl_contact_id\nfrom ins`;\n}\n\n// Save the AI decision (once) and queue the first emails in the same statement.\nfunction sqlSaveQualification(leadId, q, stage, messages) {\n  return `with p as (select ${sqlJson({ q, stage, messages })} as j),\nu as (\n  update leads set qualification = j->'q'->>'qualification', score = (j->'q'->>'score')::int,\n         reason = j->'q'->>'reason', qualified_by = j->'q'->>'qualified_by', stage = j->>'stage', updated_at = now()\n  from p where leads.id = ${sqlText(leadId)}::uuid and leads.qualification is null\n  returning leads.id, leads.automation_paused\n),\nm as (\n  insert into messages (lead_id, appointment_id, appt_version, kind, dedupe_key, to_email, subject, body_html, send_at)\n  select u.id, x.appointment_id, x.appt_version, x.kind, x.dedupe_key, x.to_email, x.subject, x.body_html, x.send_at\n  from u, p, jsonb_to_recordset(p.j->'messages') as x(appointment_id text, appt_version int, kind text, dedupe_key text,\n       to_email text, subject text, body_html text, send_at timestamptz)\n  where not u.automation_paused\n  on conflict (dedupe_key) do nothing\n  returning id\n),\na as (\n  insert into activity (lead_id, what)\n  select u.id, 'AI: ' || (j->'q'->>'qualification') || ' (' || (j->'q'->>'score') || ') ' || (j->'q'->>'reason')\n  from u, p\n)\nselect (select count(*) from u)::int as updated, (select count(*) from m)::int as queued`;\n}\n\nfunction sqlSaveGhlIds(leadId, contactId, opportunityId) {\n  return `update leads set ghl_contact_id = coalesce(${sqlText(contactId)}, ghl_contact_id),\n       ghl_opportunity_id = coalesce(${sqlText(opportunityId)}, ghl_opportunity_id), updated_at = now()\nwhere id = ${sqlText(leadId)}::uuid\nreturning id, ghl_contact_id, ghl_opportunity_id`;\n}\n\n// Find the lead and its appointments for a booking event.\nfunction sqlLoadAppointmentContext({ contact_id, email, appointment_id }) {\n  return `with l as (\n  select * from leads\n  where (${sqlText(contact_id)} is not null and ghl_contact_id = ${sqlText(contact_id)})\n     or (${sqlText(email)} is not null and email = lower(${sqlText(email)}))\n  order by (ghl_contact_id = ${sqlText(contact_id)}) desc nulls last\n  limit 1\n)\nselect to_jsonb(l) as lead,\n  (select to_jsonb(a) from appointments a where a.id = ${sqlText(appointment_id)}) as current,\n  coalesce((select jsonb_agg(to_jsonb(a)) from appointments a\n            where a.lead_id = l.id and a.id <> ${sqlText(appointment_id)} and a.status in ('booked','rescheduled')), '[]'::jsonb) as other_active\nfrom (select 1) one left join l on true`;\n}\n\n// Apply a booking change in one statement:\n// save the appointment, retire replaced ones, cancel every pending email of the\n// lead (except the ones we are about to queue), queue the new ones, move the stage.\nfunction sqlApplyAppointment(plan) {\n  const { appointment: a, replace_ids, stage, messages, keep_keys, activity, action } = plan;\n  return `with p as (select ${sqlJson({ messages })} as j),\nap as (\n  insert into appointments (id, lead_id, status, start_at, version)\n  values (${sqlText(a.id)}, ${sqlText(a.lead_id)}::uuid, ${sqlText(a.status)}, ${sqlText(a.start_at)}::timestamptz, ${Number(a.version)})\n  on conflict (id) do update set status = excluded.status, previous_start_at = appointments.start_at,\n    start_at = excluded.start_at, version = excluded.version, updated_at = now()\n  returning id, version\n),\nrep as (\n  update appointments set status = 'replaced', updated_at = now()\n  where id = any(${sqlText(\"{\" + (replace_ids || []).map((x) => '\"' + String(x).replace(/[\"\\\\]/g, \"\") + '\"').join(\",\") + \"}\")}::text[])\n    and id <> ${sqlText(a.id)}\n  returning id\n),\ncan as (\n  update messages set status = 'cancelled', cancelled_at = now(), cancel_reason = ${sqlText(\"replaced by: \" + action)}\n  where lead_id = ${sqlText(a.lead_id)}::uuid and status = 'pending'\n    and dedupe_key <> all(${sqlText(\"{\" + (keep_keys || []).map((k) => '\"' + String(k).replace(/[\"\\\\]/g, \"\") + '\"').join(\",\") + \"}\")}::text[])\n  returning id\n),\nm as (\n  insert into messages (lead_id, appointment_id, appt_version, kind, dedupe_key, to_email, subject, body_html, send_at)\n  select l.id, x.appointment_id, x.appt_version, x.kind, x.dedupe_key, x.to_email, x.subject, x.body_html, x.send_at\n  from leads l, p, jsonb_to_recordset(p.j->'messages') as x(appointment_id text, appt_version int, kind text, dedupe_key text,\n       to_email text, subject text, body_html text, send_at timestamptz)\n  where l.id = ${sqlText(a.lead_id)}::uuid and not l.automation_paused\n  on conflict (dedupe_key) do nothing\n  returning id\n),\nlu as (\n  update leads set stage = ${sqlText(stage)},\n    booked_at = coalesce(booked_at, now()),\n    showed_at = case when ${sqlText(action)} = 'showed' then coalesce(showed_at, now()) else showed_at end,\n    no_show_count = no_show_count + case when ${sqlText(action)} = 'no_show' then 1 else 0 end,\n    updated_at = now()\n  where id = ${sqlText(a.lead_id)}::uuid\n  returning id\n),\nact as (insert into activity (lead_id, what) values (${sqlText(a.lead_id)}::uuid, ${sqlText(activity)}))\nselect (select count(*) from can)::int as cancelled, (select count(*) from m)::int as queued,\n       (select count(*) from rep)::int as replaced, ${sqlText(action)} as action`;\n}\n\n// Message Sender: claim up to 25 due emails. Emails that should no longer go\n// out (person took over, call moved or cancelled, lead already booked) are\n// cancelled here instead of sent. Writes the sender heartbeat.\nfunction sqlClaimDue(limit = 25) {\n  return `with s as (select * from app_settings),\nhb as (\n  insert into heartbeats (name, last_run_at) values ('sender', now())\n  on conflict (name) do update set last_run_at = now()\n),\ndue as (\n  select m.id,\n    case\n      when l.automation_paused then 'automation stopped for this lead'\n      when m.appointment_id is not null and (a.id is null or a.version <> m.appt_version) then 'appointment changed since this was planned'\n      when m.kind like 'reminder%' and a.status not in ('booked','rescheduled') then 'call no longer booked'\n      when m.kind like 'reminder%' and a.start_at < now() + interval '10 minutes' then 'too close to the call'\n      when m.kind like 'book_nudge%' and l.booked_at is not null then 'lead already booked'\n      when m.send_at < now() - interval '24 hours' then 'more than 24 hours late'\n    end as skip_reason\n  from messages m\n  join leads l on l.id = m.lead_id\n  left join appointments a on a.id = m.appointment_id\n  where m.status = 'pending' and m.send_at <= now()\n  order by m.send_at\n  limit ${Number(limit)}\n  for update of m skip locked\n),\nupd as (\n  update messages m set\n    status        = case when due.skip_reason is null then 'sending' else 'cancelled' end,\n    cancel_reason = due.skip_reason,\n    cancelled_at  = case when due.skip_reason is null then null else now() end,\n    attempts      = m.attempts + case when due.skip_reason is null then 1 else 0 end,\n    claimed_at    = now(),\n    sent_to       = coalesce(nullif(trim(s.test_recipient), ''), m.to_email),\n    sent_subject  = case when nullif(trim(s.test_recipient), '') is null then m.subject\n                         else '[TEST for ' || m.to_email || '] ' || m.subject end\n  from due, s\n  where m.id = due.id\n  returning m.id, m.lead_id, m.kind, m.sent_to, m.sent_subject, m.body_html, m.attempts, due.skip_reason\n)\nselect id, lead_id, kind, sent_to, sent_subject, body_html, attempts from upd where skip_reason is null order by id`;\n}\n\nfunction sqlMarkSent(messageId, gmailId, threadId) {\n  return `with m as (\n  update messages set status = 'sent', sent_at = now(), last_error = null,\n    provider_message_id = ${sqlText(gmailId)}, provider_thread_id = ${sqlText(threadId)}\n  where id = ${Number(messageId)} and status = 'sending'\n  returning id, lead_id, kind, sent_subject\n),\nl as (\n  update leads set first_reply_at = coalesce(first_reply_at, now()), updated_at = now()\n  from m where leads.id = m.lead_id and m.kind in ('booking_link','polite_reply','review_ack')\n  returning leads.id\n),\na as (insert into activity (lead_id, what) select lead_id, 'Email sent: ' || sent_subject from m)\nselect id, kind, (select count(*) from l)::int as first_reply from m`;\n}\n\n// After a failed send: retry in 2, then 4 minutes; after 3 attempts give up and raise an alert.\nfunction sqlMarkFailed(messageId, error) {\n  return `with m as (\n  update messages set\n    status = case when attempts >= 3 then 'failed' else 'pending' end,\n    send_at = case when attempts >= 3 then send_at else now() + make_interval(mins => power(2, attempts)::int) end,\n    last_error = left(${sqlText(error)}, 500)\n  where id = ${Number(messageId)} and status = 'sending'\n  returning id, lead_id, kind, status, attempts, sent_to, last_error\n),\nal as (\n  insert into alerts (alert_key, level, title, details)\n  select 'msg-failed:' || id, 'error', 'Email could not be sent',\n         kind || ' to ' || sent_to || ' failed ' || attempts || ' times: ' || coalesce(last_error, '')\n  from m where status = 'failed'\n  on conflict (alert_key) do nothing\n  returning alert_key, title, details\n)\nselect m.id, m.status, m.attempts, (select count(*) from al)::int > 0 as alert, al.title, al.details\nfrom m left join al on true`;\n}\n\n// A human stepped in (or handed back). Finds the lead by Gmail thread first,\n// then by email or GHL contact id. For team emails, ignores our own sends.\nfunction sqlHumanEvent(ev) {\n  const isTeamGmail = ev.channel === \"gmail\" && ev.who === \"team\";\n  const ours = isTeamGmail\n    ? `exists (select 1 from messages where provider_message_id = ${sqlText(ev.gmail_id)})\n    or exists (select 1 from messages where status = 'sending' and lower(sent_to) = lower(${sqlText(ev.email)}) and claimed_at > now() - interval '3 minutes')\n    or exists (select 1 from messages where status = 'sent' and lower(sent_to) = lower(${sqlText(ev.email)}) and sent_subject = ${sqlText(ev.subject)} and sent_at > now() - interval '5 minutes')`\n    : \"false\";\n  const findLead = `select l.* from leads l\n  where (${sqlText(ev.thread_id)} is not null and l.id = (select lead_id from messages where provider_thread_id = ${sqlText(ev.thread_id)} order by id desc limit 1))\n     or (${sqlText(ev.contact_id)} is not null and l.ghl_contact_id = ${sqlText(ev.contact_id)})\n     or (${sqlText(ev.email)} is not null and l.email = lower(${sqlText(ev.email)}))\n  order by (l.id = (select lead_id from messages where provider_thread_id = ${sqlText(ev.thread_id)} order by id desc limit 1)) desc nulls last\n  limit 1`;\n  if (ev.action === \"resume\") {\n    return `with l as (${findLead}),\nu as (update leads set automation_paused = false, paused_reason = null, updated_at = now()\n      from l where leads.id = l.id and leads.automation_paused returning leads.*),\na as (insert into activity (lead_id, what) select id, ${sqlText(\"Automation resumed: \" + ev.reason)} from u)\nselect (select count(*) from l)::int as found, (select count(*) from u)::int as changed, 0 as cancelled, 'resume' as action,\n       u.id, u.full_name, u.email, u.phone, u.company, u.website, u.source, u.ghl_contact_id\nfrom (select 1) one left join u on true`;\n  }\n  return `with ours as (select (${ours}) as is_ours),\nl as (${findLead}),\nu as (update leads set automation_paused = true, paused_at = now(), paused_reason = ${sqlText(ev.reason)}, updated_at = now()\n      from l, ours where leads.id = l.id and not leads.automation_paused and not ours.is_ours returning leads.*),\nc as (update messages set status = 'cancelled', cancelled_at = now(), cancel_reason = ${sqlText(\"automation stopped: \" + ev.reason)}\n      from u where messages.lead_id = u.id and messages.status = 'pending' returning messages.id),\na as (insert into activity (lead_id, what) select id, ${sqlText(\"Automation stopped: \" + ev.reason)} from u)\nselect (select count(*) from l)::int as found, (select count(*) from u)::int as changed, (select count(*) from c)::int as cancelled,\n       (select is_ours from ours) as is_ours, 'pause' as action, u.id, u.full_name, u.email, u.phone, u.company, u.website, u.source, u.ghl_contact_id\nfrom (select 1) one left join u on true`;\n}\n\n// Watchdog: find every current problem, store each one once, return only new ones.\nfunction sqlWatchdog() {\n  return `with s as (select * from app_settings),\nhb as (\n  insert into heartbeats (name, last_run_at) values ('watchdog', now())\n  on conflict (name) do update set last_run_at = now()\n),\nproblems as (\n  select 'slow-reply:' || l.id as alert_key, 'warning' as level, 'A lead is still waiting for a first reply' as title,\n         coalesce(l.full_name, l.email) || ' (' || l.source || ') opted in ' ||\n         round(extract(epoch from now() - l.opted_in_at) / 60) || ' minutes ago and has had no email yet.' as details\n  from leads l, s\n  where l.first_reply_at is null and not l.automation_paused and l.origin = 'live'\n    and l.opted_in_at < now() - make_interval(mins => s.first_reply_sla_minutes)\n    and l.opted_in_at > now() - interval '3 days'\n  union all\n  select 'review-waiting:' || l.id, 'warning', 'A lead needs your review',\n         coalesce(l.full_name, l.email) || ' (' || l.source || ') has waited 4+ hours for a person to review: ' || coalesce(l.reason, '')\n  from leads l\n  where l.qualification = 'Needs Review' and not l.automation_paused and l.booked_at is null and l.origin = 'live'\n    and l.opted_in_at < now() - interval '4 hours' and l.opted_in_at > now() - interval '7 days'\n  union all\n  select 'msg-failed:' || m.id, 'error', 'Email could not be sent',\n         m.kind || ' to ' || coalesce(m.sent_to, m.to_email) || ' failed ' || m.attempts || ' times: ' || coalesce(m.last_error, 'unknown error')\n  from messages m where m.status = 'failed'\n  union all\n  select 'msg-stuck:' || m.id, 'error', 'Email stuck while sending (check Gmail before resending)',\n         m.kind || ' to ' || coalesce(m.sent_to, m.to_email) || ' has been \"sending\" since ' || to_char(m.claimed_at, 'YYYY-MM-DD HH24:MI') || ' UTC.'\n  from messages m where m.status = 'sending' and m.claimed_at < now() - interval '10 minutes'\n  union all\n  select 'sender-down:' || to_char(date_trunc('hour', now()), 'YYYYMMDDHH24'), 'error', 'The Message Sender workflow is not running',\n         'Last run: ' || coalesce(to_char(max(h.last_run_at), 'YYYY-MM-DD HH24:MI') || ' UTC', 'never') || '. No emails are going out.'\n  from (select 1) one left join heartbeats h on h.name = 'sender'\n  having max(h.last_run_at) is null or max(h.last_run_at) < now() - interval '5 minutes'\n  union all\n  select 'overdue:' || to_char(date_trunc('hour', now()), 'YYYYMMDDHH24'), 'error', 'Emails are overdue',\n         count(*) || ' email(s) should have gone out more than 10 minutes ago.'\n  from messages where status = 'pending' and send_at < now() - interval '10 minutes'\n  having count(*) > 0\n),\nins as (\n  insert into alerts (alert_key, level, title, details)\n  select alert_key, level, title, details from problems\n  on conflict (alert_key) do nothing\n  returning alert_key, level, title, details\n)\nselect * from ins`;\n}\n\nfunction sqlRecordAlert(key, level, title, details) {\n  return `insert into alerts (alert_key, level, title, details)\nvalues (${sqlText(key)}, ${sqlText(level)}, ${sqlText(title)}, ${sqlText(details)})\non conflict (alert_key) do nothing\nreturning alert_key`;\n}\n\n\n// ===== this step =====\nconst hint = $('Read booking webhook (Code in JavaScript)').first().json;\nconst t = normalizeGhlAppointment(null, hint); // the webhook data is the source (no API access)\nconst key = t.ok ? t.event_key : 'invalid:' + hashText(JSON.stringify(hint.raw));\nreturn { json: { ...t, hint,\n  sql_event: sqlRecordEvent(key, 'appointment', { appointment: t.appt, webhook: hint.raw }),\n  sql_context: sqlLoadAppointmentContext({ contact_id: t.appt.contact_id || hint.contact_id, email: hint.email, appointment_id: t.appt.id }),\n} };\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        -96
+      ],
+      "id": "3d640d25-dc09-4046-b1e9-d3b1804b6d27",
+      "name": "Compare with webhook (Code in JavaScript)",
+      "notes": "Turns the webhook data into one clean appointment (id, status, start time) and builds its event_key, e.g. appointment:aa-test-appt-001:booked:2026-12-09T08:00. It also prepares 2 SQL queries: sql_event (record this event once, for dedupe) and sql_context (load the lead and their appointments)."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $json.sql_event }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1120,
+        -96
+      ],
+      "id": "eead683b-0491-4f54-ba93-20c0d066e86b",
+      "name": "Record event (dedupe) - Execute a SQL query",
+      "credentials": {
+        "postgres": {
+          "id": "gUFUCYtZs01Ea9Qg",
+          "name": "AA-S2L Supabase"
+        }
+      },
+      "notes": "Saves this booking event in the events table only once (event_key is unique). is_new = true the first time, false if GHL sent the same event again; times_seen counts the copies."
+    },
+    {
+      "parameters": {
+        "jsCode": "return { json: { ...$('Compare with webhook (Code in JavaScript)').item.json, is_new: $json.is_new, times_seen: $json.times_seen } };"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        -96
+      ],
+      "id": "109198ab-e6c9-40e1-abfa-39126891dd07",
+      "name": "Attach dedupe result - Code in JavaScript",
+      "notes": "The SQL node returns only is_new and times_seen. This puts them back together with the full appointment data from \"Compare with webhook\", so the next nodes have everything in one item."
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst r = $json;\nreturn [{ json: { code: r.ok ? 200 : 400, body: { appointment: r.appt.id, status: !r.ok ? 'rejected' : r.is_new ? 'processing' : 'duplicate ignored', times_seen: r.times_seen, errors: r.ok ? undefined : r.errors } } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        -256
+      ],
+      "id": "4af66529-6e3f-47a7-a538-1c17ad146e8b",
+      "name": "Build webhook answer - Code in JavaScript",
+      "notes": "Builds the answer for GHL: 200 \"processing\" for a new event, 200 \"duplicate ignored\" for a copy, 400 \"rejected\" for bad data."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": "={{ $json.code }}"
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1728,
+        -256
+      ],
+      "id": "9d44df56-c621-4464-95cb-a8e8f88184bc",
+      "name": "Answer GHL - Respond to Webhook",
+      "notes": "Answers GHL right away, so GHL doesn't wait or retry. The rest of the work (emails, deal, Slack) continues after the answer."
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1792,
+        64
+      ],
+      "id": "1a3867d2-11c6-4d4e-af04-6ba8090c3333",
+      "name": "Duplicate: ignored (No Operation, do nothing)"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.ok === true && $json.is_new === true }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "true",
+                      "singleValue": true
+                    },
+                    "id": "d2cd12e3-c27b-40f5-b2e8-d7e27f077e2f"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "New change"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "2b381e2b-0b79-47ee-9558-b0d08724ad25",
+                    "leftValue": "={{ $json.ok === false && $json.is_new === true }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "true",
+                      "singleValue": true
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Bad data (first time)"
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "Duplicate"
+        }
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        1568,
+        -80
+      ],
+      "id": "be5e8595-2a55-4deb-94fa-90b55e9fb9de",
+      "name": "New, duplicate or bad? (Switch)",
+      "notes": "New change = a real booking change seen for the first time → process it. Bad data (first time) = alert the team once. Duplicate = GHL sent the same event again → ignore it."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $json.sql_context }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1872,
+        -96
+      ],
+      "id": "99c7e4ea-db60-4a68-89a9-93132566369b",
+      "name": "Load lead + appointment (Execute a SQL query)",
+      "credentials": {
+        "postgres": {
+          "id": "gUFUCYtZs01Ea9Qg",
+          "name": "AA-S2L Supabase"
+        }
+      },
+      "notes": "Finds the lead by email (or GHL contact id), this appointment if we already know it (current), and the lead's other active bookings (other_active). The next node compares them to decide what changed."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== from lib/util-work-around.mjs (tested in tests/) =====\n// Small helpers shared by every workflow. Plain JavaScript with no imports,\n// because n8n Code nodes cannot import files: scripts/build-workflows.mjs pastes\n// these functions into the Code nodes, so the tested code is the code that runs.\n\n// 53-bit string hash (cyrb53), run twice with different seeds -> 26 hex chars.\n// Used only to build dedupe keys, not for security.\nfunction hashText(str) {\n  const run = (seed) => {\n    let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;\n    for (let i = 0; i < str.length; i++) {\n      const ch = str.charCodeAt(i);\n      h1 = Math.imul(h1 ^ ch, 2654435761);\n      h2 = Math.imul(h2 ^ ch, 1597334677);\n    }\n    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);\n    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);\n    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, \"0\");\n  };\n  return run(1) + run(7).slice(0, 12);\n}\n\n// Trim, collapse spaces, drop control characters (Postgres rejects \\u0000), cap length.\nfunction cleanText(v, max = 500) {\n  if (v === undefined || v === null) return null;\n  if (Array.isArray(v)) v = v.join(\", \");\n  const s = String(v).replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]/g, \"\").replace(/[ \\t]+/g, \" \").trim();\n  if (!s) return null;\n  return s.length > max ? s.slice(0, max) : s;\n}\n\nfunction isEmail(s) {\n  return typeof s === \"string\" && /^[^\\s@<>()[\\],;:\"]+@[^\\s@<>()[\\],;:\"]+\\.[a-z]{2,}$/i.test(s);\n}\n\nfunction escapeHtml(s) {\n  return String(s ?? \"\").replace(/&/g, \"&amp;\").replace(/</g, \"&lt;\").replace(/>/g, \"&gt;\").replace(/\"/g, \"&quot;\").replace(/'/g, \"&#39;\");\n}\n\n// --- SQL literals --------------------------------------------------------\n// Every value that reaches SQL goes through one of these two functions.\n// Single quotes are doubled (standard_conforming_strings is on in Postgres,\n// so backslashes are plain characters). This is the only escaping path.\nfunction sqlText(v) {\n  if (v === undefined || v === null) return \"null\";\n  return \"'\" + String(v).replace(/\\u0000/g, \"\").replace(/'/g, \"''\") + \"'\";\n}\n\nfunction stripNul(v) {\n  if (typeof v === \"string\") return v.replace(/\\u0000/g, \"\");\n  if (Array.isArray(v)) return v.map(stripNul);\n  if (v && typeof v === \"object\") {\n    const o = {};\n    for (const [k, x] of Object.entries(v)) if (x !== undefined) o[k] = stripNul(x);\n    return o;\n  }\n  return v;\n}\n\nfunction sqlJson(obj) {\n  return sqlText(JSON.stringify(stripNul(obj ?? null))) + \"::jsonb\";\n}\n\nfunction addMinutes(date, minutes) {\n  return new Date(new Date(date).getTime() + minutes * 60000);\n}\n\nfunction toIso(d) {\n  if (d === undefined || d === null || d === \"\") return null;\n  const t = typeof d === \"number\" ? new Date(d < 1e12 ? d * 1000 : d) : new Date(d);\n  return isNaN(t.getTime()) ? null : t.toISOString();\n}\n\nfunction firstName(fullName) {\n  const n = cleanText(fullName, 120);\n  if (!n) return \"there\";\n  return n.split(\" \")[0];\n}\n\nfunction splitName(fullName) {\n  const n = cleanText(fullName, 120) || \"\";\n  const parts = n.split(\" \");\n  return { first: parts[0] || \"\", last: parts.slice(1).join(\" \") };\n}\n\n// GHL \"Webhook\" actions cannot send headers, so GHL sends a shared secret in its\n// custom data (key \"secret\") and n8n compares it with the ghl_webhook_secret\n// setting. Empty setting = no check.\nfunction ghlSecretOk(body, expected) {\n  if (!expected) return true;\n  const cd = (body && (body.customData || body.custom_data)) || {};\n  return String(cd.secret ?? \"\") === String(expected);\n}\n\n// Copy of a GHL webhook body without the secret, safe to store in the database.\nfunction withoutSecret(body) {\n  if (!body || typeof body !== \"object\") return body ?? null;\n  const out = { ...body };\n  for (const k of [\"customData\", \"custom_data\"]) if (out[k] && typeof out[k] === \"object\") { out[k] = { ...out[k] }; delete out[k].secret; }\n  return out;\n}\n\n\n// ===== from lib/messages.mjs (tested in tests/) =====\n// Every email the system can send, and when. One place to change wording or timing.\n\n\n// Pipeline stages in GoHighLevel (pipeline \"AA-Speed to Lead\"), in order.\nconst STAGES = {\n  needs_review: \"Needs Review\",\n  not_qualified: \"Not Qualified\",\n  qualified: \"Qualified - Link Sent\",\n  booked: \"Call Booked\",\n  rescheduled: \"Call Rescheduled\",\n  cancelled: \"Call Cancelled\",\n  no_show: \"No-Show\",\n  showed: \"Showed\",\n};\nconst STAGE_ORDER = Object.values(STAGES);\n\n// Timings in minutes. \"at\" = minutes after now; \"before\" = minutes before the call.\nconst PLANS = {\n  \"Qualified\":     [{ kind: \"booking_link\", at: 0 }, { kind: \"book_nudge_1\", at: 24 * 60 }, { kind: \"book_nudge_2\", at: 72 * 60 }],\n  \"Not Qualified\": [{ kind: \"polite_reply\", at: 0 }],\n  \"Needs Review\":  [{ kind: \"review_ack\", at: 0 }],\n  booked:          [{ kind: \"booking_confirm\", at: 0 }, { kind: \"reminder_24h\", before: 24 * 60 }, { kind: \"reminder_1h\", before: 60 }],\n  rescheduled:     [{ kind: \"reschedule_confirm\", at: 0 }, { kind: \"reminder_24h\", before: 24 * 60 }, { kind: \"reminder_1h\", before: 60 }],\n  cancelled:       [{ kind: \"cancel_rebook_1\", at: 0 }, { kind: \"cancel_rebook_2\", at: 48 * 60 }],\n  no_show:         [{ kind: \"noshow_rebook_1\", at: 10 }, { kind: \"noshow_rebook_2\", at: 24 * 60 }, { kind: \"noshow_rebook_3\", at: 72 * 60 }],\n  showed:          [],\n};\n\n// The first email a lead gets. Its send time is the \"first reply\" on the dashboard.\nconst FIRST_REPLY_KINDS = [\"booking_link\", \"polite_reply\", \"review_ack\"];\n\nfunction bookingLink(settings, lead) {\n  const base = settings.booking_url || \"\";\n  const { first, last } = splitName(lead.full_name);\n  const q = [[\"first_name\", first], [\"last_name\", last], [\"email\", lead.email], [\"phone\", lead.phone || \"\"]]\n    .filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join(\"&\");\n  return base + (q ? (base.includes(\"?\") ? \"&\" : \"?\") + q : \"\");\n}\n\nfunction formatCallTime(iso, tz) {\n  try {\n    return new Intl.DateTimeFormat(\"en-US\", {\n      weekday: \"long\", month: \"long\", day: \"numeric\", hour: \"numeric\", minute: \"2-digit\",\n      timeZone: tz || \"America/New_York\", timeZoneName: \"short\",\n    }).format(new Date(iso));\n  } catch {\n    return new Date(iso).toUTCString();\n  }\n}\n\nfunction wrap(lead, settings, paragraphs, cta) {\n  const p = paragraphs.map((t) => `<p>${t}</p>`).join(\"\");\n  const button = cta ? `<p><a href=\"${escapeHtml(cta.url)}\" style=\"display:inline-block;background:#14213a;color:#ffffff;padding:10px 18px;border-radius:6px;text-decoration:none;font-weight:600\">${escapeHtml(cta.label)}</a></p><p style=\"font-size:13px;color:#555\">Or copy this link: ${escapeHtml(cta.url)}</p>` : \"\";\n  return `<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#14213a\"><p>Hi ${escapeHtml(firstName(lead.full_name))},</p>${p}${button}<p>${escapeHtml(settings.sender_name || \"The team\")}<br>${escapeHtml(settings.agency_name || \"\")}</p></div>`;\n}\n\nfunction renderMessage(kind, { lead, settings, appt }) {\n  const agency = escapeHtml(settings.agency_name || \"our team\");\n  const link = { url: bookingLink(settings, lead), label: \"Pick a time for your call\" };\n  const when = appt ? escapeHtml(formatCallTime(appt.start_at, settings.timezone)) : \"\";\n  const company = lead.company ? ` at ${escapeHtml(lead.company)}` : \"\";\n  const T = {\n    booking_link: [\"Your strategy call with \" + (settings.agency_name || \"us\"), [\n      `Thanks for reaching out about growth${company}. From what you shared, it sounds like we can help.`,\n      \"The next step is a free 30-minute strategy call. Pick any time that suits you below.\",\n    ], link],\n    book_nudge_1: [\"Still keen to talk growth?\", [\n      \"Just checking you saw the link to book your free strategy call. It takes 10 seconds and the calendar shows live availability.\",\n    ], link],\n    book_nudge_2: [\"Last nudge from me\", [\n      \"I don't want to fill your inbox, so this is my last reminder. If growing your pipeline is still on your list, grab a time below and we'll come prepared with ideas for your business.\",\n    ], link],\n    polite_reply: [\"Thanks for getting in touch\", [\n      `Thank you for your interest in ${agency}. We read every request carefully.`,\n      \"Right now our programs are built for B2B companies with a dedicated monthly marketing budget, so we're probably not the best fit for you at this stage.\",\n      \"If things change, just reply to this email and we'll happily take another look.\",\n    ], null],\n    review_ack: [\"We got your request\", [\n      `Thanks for reaching out to ${agency}. A strategist is looking at your details now and will reply personally within one business day.`,\n    ], null],\n    booking_confirm: [\"Confirmed: your strategy call on \" + (appt ? formatCallTime(appt.start_at, settings.timezone) : \"\"), [\n      `You're booked in for <b>${when}</b>.`,\n      \"To make the 30 minutes count, have a rough idea of your current lead volume and monthly marketing budget. If you need to move the call, use the link in your calendar invite.\",\n    ], null],\n    reschedule_confirm: [\"Updated: your call is now on \" + (appt ? formatCallTime(appt.start_at, settings.timezone) : \"\"), [\n      `No problem, your call has moved to <b>${when}</b>. Your earlier reminders are cancelled and you'll get new ones for this time.`,\n    ], null],\n    reminder_24h: [\"Tomorrow: your strategy call\", [`A quick reminder that we're speaking <b>${when}</b>. See you then!`], null],\n    reminder_1h: [\"In 1 hour: your strategy call\", [`We're speaking in about an hour (<b>${when}</b>). The meeting link is in your calendar invite.`], null],\n    cancel_rebook_1: [\"Sorry we won't speak this time\", [\n      \"Your call has been cancelled. If you'd still like to talk, you can pick a new time below whenever suits you.\",\n    ], link],\n    cancel_rebook_2: [\"Want to pick a new time?\", [\"Just making sure you have the link if you'd like to rebook your strategy call.\"], link],\n    noshow_rebook_1: [\"We missed you today\", [\n      \"We were ready for our call but couldn't connect. No worries, these things happen. Pick a new time below.\",\n    ], link],\n    noshow_rebook_2: [\"Shall we try again?\", [\"Your spot is still open. Choose a time that works better for you.\"], link],\n    noshow_rebook_3: [\"Closing the loop\", [\n      \"This is my last message about the call. If now isn't the right time, no problem. The link below stays open if you change your mind.\",\n    ], link],\n  };\n  const t = T[kind];\n  if (!t) throw new Error(`No email template for \"${kind}\"`);\n  return { subject: t[0], body_html: wrap(lead, settings, t[1], t[2]) };\n}\n\n// Messages a lead should get right after qualification.\nfunction planLeadMessages(lead, qualification, settings, now) {\n  return (PLANS[qualification] || []).map((step) => ({\n    kind: step.kind,\n    dedupe_key: `lead:${lead.id}:${step.kind}`,\n    appointment_id: null,\n    appt_version: null,\n    to_email: lead.email,\n    send_at: addMinutes(now, step.at).toISOString(),\n    ...renderMessage(step.kind, { lead, settings }),\n  }));\n}\n\n// Messages after an appointment change. Reminders that would already be in the\n// past (or within 2 minutes) are skipped.\nfunction planAppointmentMessages(action, lead, appt, settings, now) {\n  const out = [];\n  for (const step of PLANS[action] || []) {\n    const sendAt = step.before !== undefined ? addMinutes(appt.start_at, -step.before) : addMinutes(now, step.at);\n    if (step.before !== undefined && sendAt.getTime() < new Date(now).getTime() + 2 * 60000) continue;\n    out.push({\n      kind: step.kind,\n      dedupe_key: `appt:${appt.id}:v${appt.version}:${step.kind}`,\n      appointment_id: appt.id,\n      appt_version: appt.version,\n      to_email: lead.email,\n      send_at: sendAt.toISOString(),\n      ...renderMessage(step.kind, { lead, settings, appt }),\n    });\n  }\n  return out;\n}\n\n\n// ===== from lib/appointments.mjs (tested in tests/) =====\n// Booking events from the GoHighLevel calendar.\n// GHL tells us \"something happened to appointment X\". We then read the real\n// appointment from the GHL API and compare it with what we stored, so the\n// decision never depends on the order or the number of webhook copies.\n\n\nconst STATUS_MAP = {\n  new: \"booked\", confirmed: \"booked\", booked: \"booked\", rescheduled: \"booked\",\n  cancelled: \"cancelled\", canceled: \"cancelled\", invalid: \"cancelled\",\n  noshow: \"no_show\", no_show: \"no_show\", \"no-show\": \"no_show\",\n  showed: \"showed\", show: \"showed\", completed: \"showed\",\n};\n\nfunction normalizeApptStatus(s) {\n  const k = String(s || \"\").trim().toLowerCase().replace(/\\s+/g, \"\");\n  return STATUS_MAP[k] || null;\n}\n\n// The GHL workflow \"Webhook\" action sends contact fields at the top, the\n// appointment under \"calendar\", and anything we add under \"customData\".\nfunction normalizeAppointmentWebhook(body) {\n  const b = body || {};\n  const cd = b.customData || b.custom_data || {};\n  const cal = b.calendar || b.appointment || {};\n  const out = {\n    appointment_id: cleanText(cd.appointment_id || b.appointment_id || cal.appointmentId || cal.appointment_id || cal.id, 100),\n    contact_id: cleanText(cd.contact_id || b.contact_id || b.contactId || cal.contactId, 100),\n    email: (cleanText(cd.email || b.email || b.contact?.email, 200) || \"\").toLowerCase() || null,\n    status_hint: normalizeApptStatus(cd.status || cal.appoinmentStatus || cal.appointmentStatus || cal.status || b.status),\n    start_hint: toIso(cd.start_time || cal.startTime || cal.start_time || b.start_time),\n  };\n  const errors = [];\n  if (!out.appointment_id) errors.push(\"no appointment id in the webhook\");\n  return { ok: errors.length === 0, errors, ...out };\n}\n\n// Response of GET /calendars/events/appointments/{id}. Falls back to the\n// webhook's own values if the API call failed.\nfunction normalizeGhlAppointment(apiResponse, hint) {\n  const a = (apiResponse && (apiResponse.appointment || apiResponse.event)) || (apiResponse && apiResponse.id ? apiResponse : null);\n  const fromApi = !!(a && a.id && !apiResponse.error);\n  const appt = {\n    id: fromApi ? a.id : hint.appointment_id,\n    contact_id: (fromApi && a.contactId) || hint.contact_id,\n    status: fromApi ? normalizeApptStatus(a.appointmentStatus || a.appoinmentStatus || a.status) : hint.status_hint,\n    start_at: fromApi ? toIso(a.startTime) : hint.start_hint,\n    updated: fromApi ? cleanText(a.dateUpdated || a.updatedAt, 60) : null,\n    verified: fromApi,\n  };\n  const errors = [];\n  const apiErr = apiResponse && apiResponse.error ? JSON.stringify(apiResponse.error) : \"\";\n  if (!fromApi && /\\b(404|not found)\\b/i.test(apiErr)) {\n    errors.push(`GoHighLevel has no appointment ${hint.appointment_id}, so this webhook was ignored`);\n    return { ok: false, errors, event_key: `appt:missing:${hint.appointment_id}`, appt };\n  }\n  if (!appt.status) errors.push(\"could not tell the appointment status\");\n  if (!appt.start_at) errors.push(\"could not tell the appointment time\");\n  const event_key = `appt:${appt.id}:${appt.status}:${appt.start_at}:${appt.updated ? hashText(appt.updated) : \"-\"}`;\n  return { ok: errors.length === 0, errors, event_key, appt };\n}\n\nconst sameMinute = (a, b) => Math.floor(new Date(a).getTime() / 60000) === Math.floor(new Date(b).getTime() / 60000);\n\n// lead: leads row, current: stored appointment (or null), otherActive: other\n// booked/rescheduled appointments of this lead, incoming: normalized appt.\n// Returns a plan, or { action: 'ignore', why }.\nfunction decideAppointment({ lead, current, otherActive = [], incoming, settings, now }) {\n  const ignore = (why) => ({ action: \"ignore\", why });\n  let action;\n  const cur = current && current.status;\n  switch (incoming.status) {\n    case \"booked\":\n      if (!current) action = otherActive.length ? \"rescheduled\" : \"booked\";\n      else if (cur === \"booked\" || cur === \"rescheduled\") {\n        if (sameMinute(current.start_at, incoming.start_at)) return ignore(\"same booking, nothing changed\");\n        action = \"rescheduled\";\n      } else if (cur === \"showed\") return ignore(\"call already marked as showed\");\n      else action = \"booked\"; // re-booked after cancel / no-show\n      break;\n    case \"cancelled\":\n      if (cur === \"cancelled\") return ignore(\"already cancelled\");\n      if (cur === \"showed\") return ignore(\"call already marked as showed\");\n      action = \"cancelled\"; break;\n    case \"no_show\":\n      if (cur === \"no_show\") return ignore(\"already marked as no-show\");\n      action = \"no_show\"; break;\n    case \"showed\":\n      if (cur === \"showed\") return ignore(\"already marked as showed\");\n      action = \"showed\"; break;\n    default:\n      return ignore(`unknown status ${incoming.status}`);\n  }\n\n  const version = (current?.version || 0) + 1;\n  const appt = { id: incoming.id, start_at: incoming.start_at, version };\n  const storedStatus = action; // booked | rescheduled | cancelled | no_show | showed\n  const messages = lead.automation_paused ? [] : planAppointmentMessages(action, lead, appt, settings, now);\n  const label = { booked: \"Call booked\", rescheduled: \"Call rescheduled\", cancelled: \"Call cancelled\", no_show: \"No-show\", showed: \"Showed up\" }[action];\n  return {\n    action,\n    appointment: { id: appt.id, lead_id: lead.id, status: storedStatus, start_at: appt.start_at, version },\n    replace_ids: !current && action === \"rescheduled\" ? otherActive.map((a) => a.id) : [],\n    stage: STAGES[action],\n    messages,\n    keep_keys: messages.map((m) => m.dedupe_key),\n    activity: `${label} (${new Date(appt.start_at).toISOString().slice(0, 16).replace(\"T\", \" \")} UTC)` +\n      (lead.automation_paused ? \", no emails because a person has taken over\" : `, ${messages.length} email(s) scheduled`),\n  };\n}\n\n\n// ===== from lib/sql-work-around.mjs (tested in tests/) =====\n// Every SQL statement the n8n workflows run. Each function returns one SQL\n// string; the n8n Postgres node runs it as-is ({{ $json.sql }}).\n// All values enter through sqlJson()/sqlText(), never by string pasting.\n\n\nconst SQL_SETTINGS = \"select * from app_settings\";\n\n// Store an incoming event once. is_new = false for the 2nd, 3rd... copy.\nfunction sqlRecordEvent(eventKey, kind, payload) {\n  return `insert into events (event_key, kind, payload)\nvalues (${sqlText(eventKey)}, ${sqlText(kind)}, ${sqlJson(payload)})\non conflict (event_key) do update set times_seen = events.times_seen + 1, last_seen_at = now()\nreturning event_key, (xmax = 0) as is_new, times_seen`;\n}\n\n// One lead per email. A repeat opt-in only bumps the counters.\nfunction sqlUpsertLead(lead, eventKey) {\n  return `with p as (select ${sqlJson(lead)} as j),\nins as (\n  insert into leads (email, full_name, phone, company, job_title, company_size, monthly_budget, website, message,\n                     source, source_detail, opted_in_at, last_opt_in_at)\n  select j->>'email', j->>'full_name', j->>'phone', j->>'company', j->>'job_title', j->>'company_size',\n         j->>'monthly_budget', j->>'website', j->>'message', j->>'source', j->>'source_detail',\n         (j->>'opted_in_at')::timestamptz, now()\n  from p\n  on conflict (email) do update\n    set last_opt_in_at = now(), opt_in_count = leads.opt_in_count + 1, updated_at = now()\n  returning leads.*, (xmax = 0) as is_new\n),\nev as (update events set lead_id = (select id from ins) where event_key = ${sqlText(eventKey)}),\nact as (\n  insert into activity (lead_id, what)\n  select ins.id, case when ins.is_new then 'Opted in from ' || ins.source\n                      else 'Opted in again from ' || (select j->>'source' from p) || ', no new emails' end\n  from ins\n)\nselect id, email, full_name, phone, company, job_title, company_size, monthly_budget, website, message,\n       source, source_detail, opted_in_at, is_new, automation_paused, qualification, ghl_contact_id\nfrom ins`;\n}\n\n// Save the AI decision (once) and queue the first emails in the same statement.\nfunction sqlSaveQualification(leadId, q, stage, messages) {\n  return `with p as (select ${sqlJson({ q, stage, messages })} as j),\nu as (\n  update leads set qualification = j->'q'->>'qualification', score = (j->'q'->>'score')::int,\n         reason = j->'q'->>'reason', qualified_by = j->'q'->>'qualified_by', stage = j->>'stage', updated_at = now()\n  from p where leads.id = ${sqlText(leadId)}::uuid and leads.qualification is null\n  returning leads.id, leads.automation_paused\n),\nm as (\n  insert into messages (lead_id, appointment_id, appt_version, kind, dedupe_key, to_email, subject, body_html, send_at)\n  select u.id, x.appointment_id, x.appt_version, x.kind, x.dedupe_key, x.to_email, x.subject, x.body_html, x.send_at\n  from u, p, jsonb_to_recordset(p.j->'messages') as x(appointment_id text, appt_version int, kind text, dedupe_key text,\n       to_email text, subject text, body_html text, send_at timestamptz)\n  where not u.automation_paused\n  on conflict (dedupe_key) do nothing\n  returning id\n),\na as (\n  insert into activity (lead_id, what)\n  select u.id, 'AI: ' || (j->'q'->>'qualification') || ' (' || (j->'q'->>'score') || ') ' || (j->'q'->>'reason')\n  from u, p\n)\nselect (select count(*) from u)::int as updated, (select count(*) from m)::int as queued`;\n}\n\nfunction sqlSaveGhlIds(leadId, contactId, opportunityId) {\n  return `update leads set ghl_contact_id = coalesce(${sqlText(contactId)}, ghl_contact_id),\n       ghl_opportunity_id = coalesce(${sqlText(opportunityId)}, ghl_opportunity_id), updated_at = now()\nwhere id = ${sqlText(leadId)}::uuid\nreturning id, ghl_contact_id, ghl_opportunity_id`;\n}\n\n// Find the lead and its appointments for a booking event.\nfunction sqlLoadAppointmentContext({ contact_id, email, appointment_id }) {\n  return `with l as (\n  select * from leads\n  where (${sqlText(contact_id)} is not null and ghl_contact_id = ${sqlText(contact_id)})\n     or (${sqlText(email)} is not null and email = lower(${sqlText(email)}))\n  order by (ghl_contact_id = ${sqlText(contact_id)}) desc nulls last\n  limit 1\n)\nselect to_jsonb(l) as lead,\n  (select to_jsonb(a) from appointments a where a.id = ${sqlText(appointment_id)}) as current,\n  coalesce((select jsonb_agg(to_jsonb(a)) from appointments a\n            where a.lead_id = l.id and a.id <> ${sqlText(appointment_id)} and a.status in ('booked','rescheduled')), '[]'::jsonb) as other_active\nfrom (select 1) one left join l on true`;\n}\n\n// Apply a booking change in one statement:\n// save the appointment, retire replaced ones, cancel every pending email of the\n// lead (except the ones we are about to queue), queue the new ones, move the stage.\nfunction sqlApplyAppointment(plan) {\n  const { appointment: a, replace_ids, stage, messages, keep_keys, activity, action } = plan;\n  return `with p as (select ${sqlJson({ messages })} as j),\nap as (\n  insert into appointments (id, lead_id, status, start_at, version)\n  values (${sqlText(a.id)}, ${sqlText(a.lead_id)}::uuid, ${sqlText(a.status)}, ${sqlText(a.start_at)}::timestamptz, ${Number(a.version)})\n  on conflict (id) do update set status = excluded.status, previous_start_at = appointments.start_at,\n    start_at = excluded.start_at, version = excluded.version, updated_at = now()\n  returning id, version\n),\nrep as (\n  update appointments set status = 'replaced', updated_at = now()\n  where id = any(${sqlText(\"{\" + (replace_ids || []).map((x) => '\"' + String(x).replace(/[\"\\\\]/g, \"\") + '\"').join(\",\") + \"}\")}::text[])\n    and id <> ${sqlText(a.id)}\n  returning id\n),\ncan as (\n  update messages set status = 'cancelled', cancelled_at = now(), cancel_reason = ${sqlText(\"replaced by: \" + action)}\n  where lead_id = ${sqlText(a.lead_id)}::uuid and status = 'pending'\n    and dedupe_key <> all(${sqlText(\"{\" + (keep_keys || []).map((k) => '\"' + String(k).replace(/[\"\\\\]/g, \"\") + '\"').join(\",\") + \"}\")}::text[])\n  returning id\n),\nm as (\n  insert into messages (lead_id, appointment_id, appt_version, kind, dedupe_key, to_email, subject, body_html, send_at)\n  select l.id, x.appointment_id, x.appt_version, x.kind, x.dedupe_key, x.to_email, x.subject, x.body_html, x.send_at\n  from leads l, p, jsonb_to_recordset(p.j->'messages') as x(appointment_id text, appt_version int, kind text, dedupe_key text,\n       to_email text, subject text, body_html text, send_at timestamptz)\n  where l.id = ${sqlText(a.lead_id)}::uuid and not l.automation_paused\n  on conflict (dedupe_key) do nothing\n  returning id\n),\nlu as (\n  update leads set stage = ${sqlText(stage)},\n    booked_at = coalesce(booked_at, now()),\n    showed_at = case when ${sqlText(action)} = 'showed' then coalesce(showed_at, now()) else showed_at end,\n    no_show_count = no_show_count + case when ${sqlText(action)} = 'no_show' then 1 else 0 end,\n    updated_at = now()\n  where id = ${sqlText(a.lead_id)}::uuid\n  returning id\n),\nact as (insert into activity (lead_id, what) values (${sqlText(a.lead_id)}::uuid, ${sqlText(activity)}))\nselect (select count(*) from can)::int as cancelled, (select count(*) from m)::int as queued,\n       (select count(*) from rep)::int as replaced, ${sqlText(action)} as action`;\n}\n\n// Message Sender: claim up to 25 due emails. Emails that should no longer go\n// out (person took over, call moved or cancelled, lead already booked) are\n// cancelled here instead of sent. Writes the sender heartbeat.\nfunction sqlClaimDue(limit = 25) {\n  return `with s as (select * from app_settings),\nhb as (\n  insert into heartbeats (name, last_run_at) values ('sender', now())\n  on conflict (name) do update set last_run_at = now()\n),\ndue as (\n  select m.id,\n    case\n      when l.automation_paused then 'automation stopped for this lead'\n      when m.appointment_id is not null and (a.id is null or a.version <> m.appt_version) then 'appointment changed since this was planned'\n      when m.kind like 'reminder%' and a.status not in ('booked','rescheduled') then 'call no longer booked'\n      when m.kind like 'reminder%' and a.start_at < now() + interval '10 minutes' then 'too close to the call'\n      when m.kind like 'book_nudge%' and l.booked_at is not null then 'lead already booked'\n      when m.send_at < now() - interval '24 hours' then 'more than 24 hours late'\n    end as skip_reason\n  from messages m\n  join leads l on l.id = m.lead_id\n  left join appointments a on a.id = m.appointment_id\n  where m.status = 'pending' and m.send_at <= now()\n  order by m.send_at\n  limit ${Number(limit)}\n  for update of m skip locked\n),\nupd as (\n  update messages m set\n    status        = case when due.skip_reason is null then 'sending' else 'cancelled' end,\n    cancel_reason = due.skip_reason,\n    cancelled_at  = case when due.skip_reason is null then null else now() end,\n    attempts      = m.attempts + case when due.skip_reason is null then 1 else 0 end,\n    claimed_at    = now(),\n    sent_to       = coalesce(nullif(trim(s.test_recipient), ''), m.to_email),\n    sent_subject  = case when nullif(trim(s.test_recipient), '') is null then m.subject\n                         else '[TEST for ' || m.to_email || '] ' || m.subject end\n  from due, s\n  where m.id = due.id\n  returning m.id, m.lead_id, m.kind, m.sent_to, m.sent_subject, m.body_html, m.attempts, due.skip_reason\n)\nselect id, lead_id, kind, sent_to, sent_subject, body_html, attempts from upd where skip_reason is null order by id`;\n}\n\nfunction sqlMarkSent(messageId, gmailId, threadId) {\n  return `with m as (\n  update messages set status = 'sent', sent_at = now(), last_error = null,\n    provider_message_id = ${sqlText(gmailId)}, provider_thread_id = ${sqlText(threadId)}\n  where id = ${Number(messageId)} and status = 'sending'\n  returning id, lead_id, kind, sent_subject\n),\nl as (\n  update leads set first_reply_at = coalesce(first_reply_at, now()), updated_at = now()\n  from m where leads.id = m.lead_id and m.kind in ('booking_link','polite_reply','review_ack')\n  returning leads.id\n),\na as (insert into activity (lead_id, what) select lead_id, 'Email sent: ' || sent_subject from m)\nselect id, kind, (select count(*) from l)::int as first_reply from m`;\n}\n\n// After a failed send: retry in 2, then 4 minutes; after 3 attempts give up and raise an alert.\nfunction sqlMarkFailed(messageId, error) {\n  return `with m as (\n  update messages set\n    status = case when attempts >= 3 then 'failed' else 'pending' end,\n    send_at = case when attempts >= 3 then send_at else now() + make_interval(mins => power(2, attempts)::int) end,\n    last_error = left(${sqlText(error)}, 500)\n  where id = ${Number(messageId)} and status = 'sending'\n  returning id, lead_id, kind, status, attempts, sent_to, last_error\n),\nal as (\n  insert into alerts (alert_key, level, title, details)\n  select 'msg-failed:' || id, 'error', 'Email could not be sent',\n         kind || ' to ' || sent_to || ' failed ' || attempts || ' times: ' || coalesce(last_error, '')\n  from m where status = 'failed'\n  on conflict (alert_key) do nothing\n  returning alert_key, title, details\n)\nselect m.id, m.status, m.attempts, (select count(*) from al)::int > 0 as alert, al.title, al.details\nfrom m left join al on true`;\n}\n\n// A human stepped in (or handed back). Finds the lead by Gmail thread first,\n// then by email or GHL contact id. For team emails, ignores our own sends.\nfunction sqlHumanEvent(ev) {\n  const isTeamGmail = ev.channel === \"gmail\" && ev.who === \"team\";\n  const ours = isTeamGmail\n    ? `exists (select 1 from messages where provider_message_id = ${sqlText(ev.gmail_id)})\n    or exists (select 1 from messages where status = 'sending' and lower(sent_to) = lower(${sqlText(ev.email)}) and claimed_at > now() - interval '3 minutes')\n    or exists (select 1 from messages where status = 'sent' and lower(sent_to) = lower(${sqlText(ev.email)}) and sent_subject = ${sqlText(ev.subject)} and sent_at > now() - interval '5 minutes')`\n    : \"false\";\n  const findLead = `select l.* from leads l\n  where (${sqlText(ev.thread_id)} is not null and l.id = (select lead_id from messages where provider_thread_id = ${sqlText(ev.thread_id)} order by id desc limit 1))\n     or (${sqlText(ev.contact_id)} is not null and l.ghl_contact_id = ${sqlText(ev.contact_id)})\n     or (${sqlText(ev.email)} is not null and l.email = lower(${sqlText(ev.email)}))\n  order by (l.id = (select lead_id from messages where provider_thread_id = ${sqlText(ev.thread_id)} order by id desc limit 1)) desc nulls last\n  limit 1`;\n  if (ev.action === \"resume\") {\n    return `with l as (${findLead}),\nu as (update leads set automation_paused = false, paused_reason = null, updated_at = now()\n      from l where leads.id = l.id and leads.automation_paused returning leads.*),\na as (insert into activity (lead_id, what) select id, ${sqlText(\"Automation resumed: \" + ev.reason)} from u)\nselect (select count(*) from l)::int as found, (select count(*) from u)::int as changed, 0 as cancelled, 'resume' as action,\n       u.id, u.full_name, u.email, u.phone, u.company, u.website, u.source, u.ghl_contact_id\nfrom (select 1) one left join u on true`;\n  }\n  return `with ours as (select (${ours}) as is_ours),\nl as (${findLead}),\nu as (update leads set automation_paused = true, paused_at = now(), paused_reason = ${sqlText(ev.reason)}, updated_at = now()\n      from l, ours where leads.id = l.id and not leads.automation_paused and not ours.is_ours returning leads.*),\nc as (update messages set status = 'cancelled', cancelled_at = now(), cancel_reason = ${sqlText(\"automation stopped: \" + ev.reason)}\n      from u where messages.lead_id = u.id and messages.status = 'pending' returning messages.id),\na as (insert into activity (lead_id, what) select id, ${sqlText(\"Automation stopped: \" + ev.reason)} from u)\nselect (select count(*) from l)::int as found, (select count(*) from u)::int as changed, (select count(*) from c)::int as cancelled,\n       (select is_ours from ours) as is_ours, 'pause' as action, u.id, u.full_name, u.email, u.phone, u.company, u.website, u.source, u.ghl_contact_id\nfrom (select 1) one left join u on true`;\n}\n\n// Watchdog: find every current problem, store each one once, return only new ones.\nfunction sqlWatchdog() {\n  return `with s as (select * from app_settings),\nhb as (\n  insert into heartbeats (name, last_run_at) values ('watchdog', now())\n  on conflict (name) do update set last_run_at = now()\n),\nproblems as (\n  select 'slow-reply:' || l.id as alert_key, 'warning' as level, 'A lead is still waiting for a first reply' as title,\n         coalesce(l.full_name, l.email) || ' (' || l.source || ') opted in ' ||\n         round(extract(epoch from now() - l.opted_in_at) / 60) || ' minutes ago and has had no email yet.' as details\n  from leads l, s\n  where l.first_reply_at is null and not l.automation_paused and l.origin = 'live'\n    and l.opted_in_at < now() - make_interval(mins => s.first_reply_sla_minutes)\n    and l.opted_in_at > now() - interval '3 days'\n  union all\n  select 'review-waiting:' || l.id, 'warning', 'A lead needs your review',\n         coalesce(l.full_name, l.email) || ' (' || l.source || ') has waited 4+ hours for a person to review: ' || coalesce(l.reason, '')\n  from leads l\n  where l.qualification = 'Needs Review' and not l.automation_paused and l.booked_at is null and l.origin = 'live'\n    and l.opted_in_at < now() - interval '4 hours' and l.opted_in_at > now() - interval '7 days'\n  union all\n  select 'msg-failed:' || m.id, 'error', 'Email could not be sent',\n         m.kind || ' to ' || coalesce(m.sent_to, m.to_email) || ' failed ' || m.attempts || ' times: ' || coalesce(m.last_error, 'unknown error')\n  from messages m where m.status = 'failed'\n  union all\n  select 'msg-stuck:' || m.id, 'error', 'Email stuck while sending (check Gmail before resending)',\n         m.kind || ' to ' || coalesce(m.sent_to, m.to_email) || ' has been \"sending\" since ' || to_char(m.claimed_at, 'YYYY-MM-DD HH24:MI') || ' UTC.'\n  from messages m where m.status = 'sending' and m.claimed_at < now() - interval '10 minutes'\n  union all\n  select 'sender-down:' || to_char(date_trunc('hour', now()), 'YYYYMMDDHH24'), 'error', 'The Message Sender workflow is not running',\n         'Last run: ' || coalesce(to_char(max(h.last_run_at), 'YYYY-MM-DD HH24:MI') || ' UTC', 'never') || '. No emails are going out.'\n  from (select 1) one left join heartbeats h on h.name = 'sender'\n  having max(h.last_run_at) is null or max(h.last_run_at) < now() - interval '5 minutes'\n  union all\n  select 'overdue:' || to_char(date_trunc('hour', now()), 'YYYYMMDDHH24'), 'error', 'Emails are overdue',\n         count(*) || ' email(s) should have gone out more than 10 minutes ago.'\n  from messages where status = 'pending' and send_at < now() - interval '10 minutes'\n  having count(*) > 0\n),\nins as (\n  insert into alerts (alert_key, level, title, details)\n  select alert_key, level, title, details from problems\n  on conflict (alert_key) do nothing\n  returning alert_key, level, title, details\n)\nselect * from ins`;\n}\n\nfunction sqlRecordAlert(key, level, title, details) {\n  return `insert into alerts (alert_key, level, title, details)\nvalues (${sqlText(key)}, ${sqlText(level)}, ${sqlText(title)}, ${sqlText(details)})\non conflict (alert_key) do nothing\nreturning alert_key`;\n}\n\n\n// ===== this step =====\nconst c = $('Attach dedupe result - Code in JavaScript').item.json;\nconst s = $('Load settings (Execute a SQL query)').first().json;\nif (!$json.lead) return { json: { route: 'unknown', appt: c.appt, email: c.hint.email } };\nconst plan = decideAppointment({ lead: $json.lead, current: $json.current, otherActive: $json.other_active || [], incoming: c.appt, settings: s, now: new Date() });\nif (plan.action === 'ignore') return { json: { route: 'ignore', why: plan.why } };\nconst lead = $json.lead;\nconst when = formatCallTime(plan.appointment.start_at, s.timezone);\nconst icon = { booked: '📅', rescheduled: '🔁', cancelled: '❌', no_show: '👻', showed: '✅' }[plan.action];\nreturn { json: { route: 'apply', plan, lead, sql: sqlApplyAppointment(plan),\n  slack: icon + ' *' + plan.stage + '*: ' + (lead.full_name || lead.email) + ' (' + lead.source + ') · ' + when +\n    '\\n' + plan.activity } };\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2096,
+        -96
+      ],
+      "id": "08936b70-a1cc-4cd7-84dd-bd79119c1e92",
+      "name": "Decide what changed - Code in JavaScript",
+      "notes": "Compares the new booking with what we had: new booking / rescheduled / cancelled / no-show / showed, or nothing changed. It plans the emails (confirmation, reminders 24h + 1h before, re-book emails), picks the pipeline stage, and builds the SQL and the Slack text. route = apply / unknown (no lead with this email) / ignore."
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route === 'apply' }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "true",
+                      "singleValue": true
+                    },
+                    "id": "244b6b35-d68a-4f1a-a589-010c773a1dfd"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Apply"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "f6ef91d5-b7c3-4b6d-8cfe-f4aa05541283",
+                    "leftValue": "={{ $json.route === 'unknown' }}",
+                    "rightValue": "",
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "true",
+                      "singleValue": true
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Unknown person"
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "Nothing changed"
+        }
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        2288,
+        -112
+      ],
+      "id": "f85fedc8-48b9-4390-a917-d631c17a1dc7",
+      "name": "What to do? (Switch)",
+      "notes": "Apply = a real change → save it, move the deal, post to Slack. Unknown person = someone booked who never came through a lead form → alert the team. Nothing changed = e.g. the same status again → ignore."
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2544,
+        144
+      ],
+      "id": "25433b7b-c8c1-4824-990e-a6882af447c8",
+      "name": "Nothing changed: ignored (No Operation, do nothing)"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $json.sql }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        2496,
+        -304
+      ],
+      "id": "bc2f2680-02fd-47ff-95c4-5102d8804e7c",
+      "name": "Apply change (cancel old emails, queue new) - Execute a SQL query",
+      "credentials": {
+        "postgres": {
+          "id": "gUFUCYtZs01Ea9Qg",
+          "name": "AA-S2L Supabase"
+        }
+      },
+      "notes": "Runs everything in one SQL: saves the appointment, cancels emails that are no longer needed, queues the new ones (in messages, sent later by WF3), moves the lead's stage and logs the activity. Returns how many were cancelled / queued."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== from lib/util-work-around.mjs (tested in tests/) =====\n// Small helpers shared by every workflow. Plain JavaScript with no imports,\n// because n8n Code nodes cannot import files: scripts/build-workflows.mjs pastes\n// these functions into the Code nodes, so the tested code is the code that runs.\n\n// 53-bit string hash (cyrb53), run twice with different seeds -> 26 hex chars.\n// Used only to build dedupe keys, not for security.\nfunction hashText(str) {\n  const run = (seed) => {\n    let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;\n    for (let i = 0; i < str.length; i++) {\n      const ch = str.charCodeAt(i);\n      h1 = Math.imul(h1 ^ ch, 2654435761);\n      h2 = Math.imul(h2 ^ ch, 1597334677);\n    }\n    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);\n    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);\n    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, \"0\");\n  };\n  return run(1) + run(7).slice(0, 12);\n}\n\n// Trim, collapse spaces, drop control characters (Postgres rejects \\u0000), cap length.\nfunction cleanText(v, max = 500) {\n  if (v === undefined || v === null) return null;\n  if (Array.isArray(v)) v = v.join(\", \");\n  const s = String(v).replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]/g, \"\").replace(/[ \\t]+/g, \" \").trim();\n  if (!s) return null;\n  return s.length > max ? s.slice(0, max) : s;\n}\n\nfunction isEmail(s) {\n  return typeof s === \"string\" && /^[^\\s@<>()[\\],;:\"]+@[^\\s@<>()[\\],;:\"]+\\.[a-z]{2,}$/i.test(s);\n}\n\nfunction escapeHtml(s) {\n  return String(s ?? \"\").replace(/&/g, \"&amp;\").replace(/</g, \"&lt;\").replace(/>/g, \"&gt;\").replace(/\"/g, \"&quot;\").replace(/'/g, \"&#39;\");\n}\n\n// --- SQL literals --------------------------------------------------------\n// Every value that reaches SQL goes through one of these two functions.\n// Single quotes are doubled (standard_conforming_strings is on in Postgres,\n// so backslashes are plain characters). This is the only escaping path.\nfunction sqlText(v) {\n  if (v === undefined || v === null) return \"null\";\n  return \"'\" + String(v).replace(/\\u0000/g, \"\").replace(/'/g, \"''\") + \"'\";\n}\n\nfunction stripNul(v) {\n  if (typeof v === \"string\") return v.replace(/\\u0000/g, \"\");\n  if (Array.isArray(v)) return v.map(stripNul);\n  if (v && typeof v === \"object\") {\n    const o = {};\n    for (const [k, x] of Object.entries(v)) if (x !== undefined) o[k] = stripNul(x);\n    return o;\n  }\n  return v;\n}\n\nfunction sqlJson(obj) {\n  return sqlText(JSON.stringify(stripNul(obj ?? null))) + \"::jsonb\";\n}\n\nfunction addMinutes(date, minutes) {\n  return new Date(new Date(date).getTime() + minutes * 60000);\n}\n\nfunction toIso(d) {\n  if (d === undefined || d === null || d === \"\") return null;\n  const t = typeof d === \"number\" ? new Date(d < 1e12 ? d * 1000 : d) : new Date(d);\n  return isNaN(t.getTime()) ? null : t.toISOString();\n}\n\nfunction firstName(fullName) {\n  const n = cleanText(fullName, 120);\n  if (!n) return \"there\";\n  return n.split(\" \")[0];\n}\n\nfunction splitName(fullName) {\n  const n = cleanText(fullName, 120) || \"\";\n  const parts = n.split(\" \");\n  return { first: parts[0] || \"\", last: parts.slice(1).join(\" \") };\n}\n\n// GHL \"Webhook\" actions cannot send headers, so GHL sends a shared secret in its\n// custom data (key \"secret\") and n8n compares it with the ghl_webhook_secret\n// setting. Empty setting = no check.\nfunction ghlSecretOk(body, expected) {\n  if (!expected) return true;\n  const cd = (body && (body.customData || body.custom_data)) || {};\n  return String(cd.secret ?? \"\") === String(expected);\n}\n\n// Copy of a GHL webhook body without the secret, safe to store in the database.\nfunction withoutSecret(body) {\n  if (!body || typeof body !== \"object\") return body ?? null;\n  const out = { ...body };\n  for (const k of [\"customData\", \"custom_data\"]) if (out[k] && typeof out[k] === \"object\") { out[k] = { ...out[k] }; delete out[k].secret; }\n  return out;\n}\n\n\n// ===== from lib/ghl-work-around.mjs (tested in tests/) =====\n// GoHighLevel helpers used inside the workflows.\n//\n// The sandbox token cannot call the GHL API (no scopes), so n8n never calls\n// the API. Instead every change is POSTed to ONE GHL workflow,\n// \"AA-S2L Sync from n8n\" (trigger: Inbound Webhook). That GHL workflow\n// creates/updates the contact, moves the deal to the stage, adds the note\n// and adds tags. Its URL is the setting ghl_sync_url.\n\n\nconst SOURCE_NAMES = { meta: \"AA Meta Ads\", website: \"AA Website\", referral: \"AA Referral\" };\n\n// What the GHL workflow does for each event (its first If/Else splits on this).\nconst GHL_EVENTS = [\"new_lead\", \"stage_change\", \"human_takeover\"];\n\nconst str = (v) => (v === undefined || v === null ? \"\" : String(v));\n\n// The one payload shape sent to the GHL workflow. Every field is always present\n// and always a string (\"\" when empty), so the GHL field mapping never breaks.\nfunction ghlSyncBody(event, lead, { stage = \"\", note = \"\", qualification = \"\", tag = \"\" } = {}) {\n  if (!GHL_EVENTS.includes(event)) throw new Error(`Unknown GHL event \"${event}\"`);\n  if (!lead || !lead.email) throw new Error(\"ghlSyncBody needs a lead with an email\");\n  const { first, last } = splitName(lead.full_name);\n  const sourceName = SOURCE_NAMES[lead.source] || \"\";\n  return {\n    event,\n    email: str(lead.email),\n    first_name: str(first),\n    last_name: str(last),\n    full_name: str(lead.full_name),\n    phone: str(lead.phone),\n    company: str(lead.company),\n    website: str(lead.website),\n    source: sourceName,\n    qualification: str(qualification),\n    stage: str(stage),\n    opportunity_name: `${lead.full_name || lead.email} - ${sourceName.replace(\"AA \", \"\") || \"Lead\"}`,\n    note: str(note),\n    tag: str(tag),\n  };\n}\n\n\n// ===== this step =====\nconst d = $('Decide what changed - Code in JavaScript').item.json;\nreturn { json: { ghl: ghlSyncBody('stage_change', d.lead, { stage: d.plan.stage }) } };\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2720,
+        -304
+      ],
+      "id": "574c4cfc-3751-4adc-9637-92da7daf3779",
+      "name": "Build GHL data - Code in JavaScript",
+      "notes": "Sends the new stage to the GHL workflow \"AA-S2L Sync from n8n\" (Stage change branch), which moves the lead's deal to that stage in the \"AA-Speed to Lead\" pipeline."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Load settings (Execute a SQL query)').first().json.ghl_sync_url }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.ghl) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2944,
+        -304
+      ],
+      "id": "0cc66d31-e975-4d94-ba18-23e5ca69a1c1",
+      "name": "Send to GHL workflow - HTTP Request",
+      "retryOnFail": true,
+      "waitBetweenTries": 2,
+      "notes": "Sends the new stage to the GHL workflow \"AA-S2L Sync from n8n\" (Stage change branch), which moves the lead's deal to that stage in the \"AA-Speed to Lead\" pipeline."
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "={{ $('Load settings (Execute a SQL query)').first().json.slack_channel || '#aa-s2l-alerts' }}",
+          "mode": "name"
+        },
+        "text": "={{ $('Decide what changed - Code in JavaScript').item.json.slack }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false,
+          "mrkdwn": true
+        }
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.7,
+      "position": [
+        3168,
+        -304
+      ],
+      "id": "343c5b83-cd40-43ce-b2ec-e84ef6d6e5e8",
+      "name": "Post booking change to Slack - Send a message",
+      "webhookId": "7d1c3db4-3370-4057-94d1-4ed9438cc0c6",
+      "credentials": {
+        "slackApi": {
+          "id": "3xq6vaYnzMBrSlxc",
+          "name": "AA-S2L Slack"
+        }
+      },
+      "notes": "Tells the team in Slack what happened: 📅 booked, 🔁 rescheduled, ❌ cancelled, 👻 no-show or ✅ showed, with the lead's name and call time."
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "={{ $('Load settings (Execute a SQL query)').first().json.slack_channel || '#aa-s2l-alerts' }}",
+          "mode": "name"
+        },
+        "text": "={{ '⚠️ Someone booked (' + ($json.email || 'no email') + ', appointment ' + $json.appt.id + ') who never came through a lead form. No emails were sent. Add them as a lead or ignore.' }}",
+        "otherOptions": {}
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.7,
+      "position": [
+        2528,
+        -96
+      ],
+      "id": "9c356c9a-38e8-4485-9a55-a43cf236aeb8",
+      "name": "Alert: booking from unknown person - Send a message",
+      "webhookId": "c0d48c0c-572e-4eab-91fd-e4e50f013bea",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "slackApi": {
+          "id": "3xq6vaYnzMBrSlxc",
+          "name": "AA-S2L Slack"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "notes": "Someone booked the calendar but isn't in our leads table. No emails are sent to them; the team decides."
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Load settings (Execute a SQL query)').first().json.alert_email }}",
+        "subject": "=[AA-S2L alert] {{ \"Alert: booking from unknown person\" }}",
+        "message": "={{ '<pre style=\"font:14px/1.5 monospace;white-space:pre-wrap\">' + String( '⚠️ Someone booked (' + ($('Decide what changed - Code in JavaScript').item.json.email || 'no email') + ', appointment ' + $('Decide what changed - Code in JavaScript').item.json.appt.id + ') who never came through a lead form. No emails were sent. Add them as a lead or ignore.' ).replace(/</g,'&lt;') + '</pre><p>Slack could not be reached, so this alert came by email.</p>' }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2768,
+        -80
+      ],
+      "id": "289b19fc-b608-4398-b82a-3a8644626259",
+      "name": "Alert: booking from unknown person (email backup) - Send a message",
+      "webhookId": "596d32bb-d32b-4533-8d90-95f07793be48",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "iD9OFuXkiyHeVIxc",
+          "name": "AA-S2L Gmail"
+        }
+      },
+      "notes": "Backup: if the Slack alert fails (Slack down, wrong token or wrong channel), the same \"unknown person booked\" alert is sent by email to alert_email, so the team still finds out."
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Booking webhook (Webhook)": {
+      "main": [
+        [
+          {
+            "node": "Load settings (Execute a SQL query)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load settings (Execute a SQL query)": {
+      "main": [
+        [
+          {
+            "node": "Read booking webhook (Code in JavaScript)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read booking webhook (Code in JavaScript)": {
+      "main": [
+        [
+          {
+            "node": "Has an appointment id? (If)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has an appointment id? (If)": {
+      "main": [
+        [
+          {
+            "node": "Compare with webhook (Code in JavaScript)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Answer: rejected (Code in JavaScript)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer: rejected (Code in JavaScript)": {
+      "main": [
+        [
+          {
+            "node": "Answer GHL - rejected (Respond to Webhook)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer GHL - rejected (Respond to Webhook)": {
+      "main": [
+        [
+          {
+            "node": "Alert: bad booking webhook (Send a message)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert: bad booking webhook (Send a message)": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Alert: bad booking webhook (email backup) - Send a message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare with webhook (Code in JavaScript)": {
+      "main": [
+        [
+          {
+            "node": "Record event (dedupe) - Execute a SQL query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record event (dedupe) - Execute a SQL query": {
+      "main": [
+        [
+          {
+            "node": "Attach dedupe result - Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach dedupe result - Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "Build webhook answer - Code in JavaScript",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "New, duplicate or bad? (Switch)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build webhook answer - Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "Answer GHL - Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New, duplicate or bad? (Switch)": {
+      "main": [
+        [
+          {
+            "node": "Load lead + appointment (Execute a SQL query)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert: bad booking webhook (Send a message)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Duplicate: ignored (No Operation, do nothing)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load lead + appointment (Execute a SQL query)": {
+      "main": [
+        [
+          {
+            "node": "Decide what changed - Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide what changed - Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "What to do? (Switch)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "What to do? (Switch)": {
+      "main": [
+        [
+          {
+            "node": "Apply change (cancel old emails, queue new) - Execute a SQL query",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert: booking from unknown person - Send a message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nothing changed: ignored (No Operation, do nothing)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply change (cancel old emails, queue new) - Execute a SQL query": {
+      "main": [
+        [
+          {
+            "node": "Build GHL data - Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build GHL data - Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "Send to GHL workflow - HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send to GHL workflow - HTTP Request": {
+      "main": [
+        [
+          {
+            "node": "Post booking change to Slack - Send a message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert: booking from unknown person - Send a message": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Alert: booking from unknown person (email backup) - Send a message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert: booking from unknown person (email backup) - Send a message": {
+      "main": [
+        []
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timeSavedMode": "fixed",
+    "errorWorkflow": "NeSVaLGQET7BRaRt",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false,
+    "timezone": "Asia/Beirut"
+  },
+  "versionId": "b593db23-c3df-411d-9f5f-00b9ba719a29",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "c3005fb383106b154c0cabcf7e6068a406c213ecf488ca0f944eb6a0246db863"
+  },
+  "nodeGroups": [],
+  "id": "x45hKcCABh9mEJhx",
+  "tags": []
+}
