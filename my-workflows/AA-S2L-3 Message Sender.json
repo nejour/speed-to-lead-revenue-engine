@@ -391,7 +391,8 @@
     "errorWorkflow": "NeSVaLGQET7BRaRt",
     "timezone": "Asia/Beirut",
     "callerPolicy": "workflowsFromSameOwner",
-    "availableInMCP": false
+    "availableInMCP": false,
+    "saveDataSuccessExecution": "none"
   },
   "versionId": "ee8c72b1-f15f-4e6c-adb7-bfea84b53ca7",
   "meta": {
