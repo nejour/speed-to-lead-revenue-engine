@@ -1,0 +1,15 @@
+{
+  "name": "aa-speed-to-lead-revenue-engine",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "22.x" },
+  "scripts": {
+    "test": "node --test tests/logic.test.mjs tests/sql.test.mjs",
+    "build:workflows": "node scripts/build-workflows.mjs",
+    "demo": "node scripts/serve.mjs --demo",
+    "dev": "node scripts/serve.mjs",
+    "lead": "node scripts/send-test-lead.mjs",
+    "booking": "node scripts/send-test-booking.mjs"
+  },
+  "devDependencies": { "@electric-sql/pglite": "^0.3.0" }
+}

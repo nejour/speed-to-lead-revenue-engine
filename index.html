@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Which lead source brings the cheapest booked calls?</title>
+<link rel="preload" href="/fonts/public-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/public-sans-latin-800-normal.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+  @font-face { font-family: "Public Sans"; font-weight: 400; font-display: swap; src: url("/fonts/public-sans-latin-400-normal.woff2") format("woff2"); }
+  @font-face { font-family: "Public Sans"; font-weight: 500 600; font-display: swap; src: url("/fonts/public-sans-latin-600-normal.woff2") format("woff2"); }
+  @font-face { font-family: "Public Sans"; font-weight: 700; font-display: swap; src: url("/fonts/public-sans-latin-700-normal.woff2") format("woff2"); }
+  @font-face { font-family: "Public Sans"; font-weight: 800; font-display: swap; src: url("/fonts/public-sans-latin-800-normal.woff2") format("woff2"); }
+  .viz-root {
+    color-scheme: light;
+    --page: #f3f5f8; --surface: #ffffff; --ink: #14213a; --ink-2: #4f5b6d; --muted: #7d8696;
+    --grid: #e3e7ee; --border: #dde2ea; --track: #edf0f4;
+    --meta: #257de0; --website: #f47230; --referral: #00b894;
+    --good: #0b7a3b; --good-bg: #e3f4ea; --warn: #8a5a00; --warn-bg: #fff4dc; --bad: #b42318; --bad-bg: #fdecea;
+  }
+  @media (prefers-color-scheme: dark) {
+    .viz-root {
+      color-scheme: dark;
+      --page: #0f1522; --surface: #182132; --ink: #eef2f8; --ink-2: #b8c1cf; --muted: #8a94a5;
+      --grid: #263043; --border: #273248; --track: #222c3e;
+      --meta: #338ced; --website: #e76624; --referral: #00a888;
+      --good: #4cc685; --good-bg: #133222; --warn: #f0c060; --warn-bg: #2e2715; --bad: #f28b82; --bad-bg: #3a1c1a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  .viz-root { background: var(--page); color: var(--ink); font: 15px/1.55 "Public Sans", system-ui, -apple-system, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; min-height: 100vh; padding: 28px 16px 64px; }
+  :focus-visible { outline: 3px solid var(--meta); outline-offset: 2px; }
+  main { max-width: 1040px; margin: 0 auto; display: grid; gap: 18px; }
+  header .who { margin: 0 0 6px; color: var(--ink-2); font-weight: 600; font-size: 14px; }
+  header h1 { font-size: clamp(28px, 4.4vw, 42px); line-height: 1.1; letter-spacing: -0.02em; font-weight: 800; margin: 0 0 14px; max-width: 22ch; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; }
+  .seg { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 3px; }
+  .seg button { font: inherit; font-size: 14px; border: 0; background: none; color: var(--ink-2); padding: 6px 12px; border-radius: 6px; cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); font-weight: 600; }
+  .meta { color: var(--ink-2); font-size: 13.5px; margin: 0; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 22px 24px; min-width: 0; }
+  .card h2 { font-size: 18px; letter-spacing: -0.01em; margin: 0 0 4px; }
+  .card .sub { color: var(--ink-2); margin: 0 0 16px; font-size: 14px; max-width: 75ch; }
+  .hero { border: 0; box-shadow: 0 1px 0 var(--border), 0 14px 34px -20px rgba(20,33,58,.4); padding: 26px 28px; }
+  .answer { font-size: clamp(20px, 2.7vw, 27px); line-height: 1.3; font-weight: 700; margin: 0 0 6px; max-width: 34ch; letter-spacing: -0.01em; }
+  .answer-sub { color: var(--ink-2); margin: 0 0 22px; font-size: 14.5px; max-width: 70ch; }
+  .bars { display: grid; gap: 10px; }
+  .bar-row { display: grid; grid-template-columns: 120px 1fr 150px; gap: 14px; align-items: center; }
+  .bar-row .name { font-weight: 600; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .dot { width: 11px; height: 11px; border-radius: 3px; flex: none; }
+  .track { height: 22px; background: var(--track); border-radius: 4px; overflow: hidden; position: relative; }
+  .fill { height: 100%; border-radius: 0 4px 4px 0; min-width: 2px; }
+  .bar-row .val { text-align: right; white-space: nowrap; }
+  .bar-row .val b { font-size: 18px; }
+  .bar-row .val small { display: block; color: var(--ink-2); font-size: 12.5px; }
+  .badge { display: inline-block; font-size: 11.5px; font-weight: 700; letter-spacing: .02em; padding: 2px 7px; border-radius: 99px; background: var(--good-bg); color: var(--good); margin-left: 6px; vertical-align: 2px; }
+  .callout { margin-top: 18px; padding: 10px 14px; border-radius: 8px; background: var(--warn-bg); color: var(--ink); font-size: 14px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .src-card { border: 1px solid var(--border); border-radius: 9px; padding: 14px 16px; border-top: 4px solid var(--c); }
+  .src-card h3 { margin: 0 0 10px; font-size: 16px; }
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; font-size: 14px; }
+  .kv dt { color: var(--ink-2); } .kv dd { margin: 0; text-align: right; font-weight: 600; }
+  .kv .best { color: var(--good); }
+  table.data { width: 100%; border-collapse: collapse; font-size: 14px; }
+  table.data th, table.data td { padding: 9px 10px; border-bottom: 1px solid var(--grid); text-align: right; white-space: nowrap; }
+  table.data th:first-child, table.data td:first-child { text-align: left; }
+  table.data th { color: var(--ink-2); font-weight: 600; font-size: 13px; }
+  td.cheapest { color: var(--good); font-weight: 700; }
+  td.cheapest::after { content: " ✓ cheapest"; font-size: 11.5px; font-weight: 600; }
+  .tbl-wrap { overflow-x: auto; }
+  .funnel td .n { font-weight: 650; }
+  .funnel td .pct { color: var(--ink-2); font-size: 12.5px; display: block; }
+  .mini { height: 7px; background: var(--track); border-radius: 4px; margin-top: 4px; overflow: hidden; }
+  .mini > i { display: block; height: 100%; border-radius: 0 3px 3px 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .status { display: flex; flex-wrap: wrap; gap: 8px 22px; font-size: 13.5px; color: var(--ink-2); }
+  .pill { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; padding: 3px 10px; border-radius: 99px; }
+  .pill.ok { background: var(--good-bg); color: var(--good); }
+  .pill.bad { background: var(--bad-bg); color: var(--bad); }
+  .pill.unk { background: var(--track); color: var(--ink-2); }
+  details summary { cursor: pointer; font-weight: 600; font-size: 16px; }
+  details dl { margin: 10px 0 0; } details dt { font-weight: 600; margin-top: 10px; } details dd { margin: 2px 0 0; color: var(--ink-2); }
+  .note { font-size: 13px; color: var(--ink-2); margin: 10px 0 0; }
+  .loading, .error { padding: 40px 20px; text-align: center; color: var(--ink-2); }
+  .banner { background: var(--warn-bg); border-radius: 8px; padding: 10px 14px; font-size: 14px; }
+  #tip { position: fixed; pointer-events: none; background: var(--ink); color: var(--surface); font-size: 13px; padding: 6px 9px; border-radius: 6px; max-width: 260px; z-index: 10; opacity: 0; transition: opacity .08s; }
+  [hidden] { display: none !important; }
+  @media (max-width: 760px) {
+    .grid3, .two { grid-template-columns: 1fr; }
+    .bar-row { grid-template-columns: 1fr auto; }
+    .bar-row .track { grid-column: 1 / -1; grid-row: 2; }
+    .card, .hero { padding: 18px; }
+  }
+</style>
+</head>
+<body>
+<div class="viz-root">
+<main>
+  <header>
+    <p class="who">Speed-to-Lead · Northbeam Growth Partners</p>
+    <h1>Which lead source brings the cheapest booked calls?</h1>
+    <div class="toolbar">
+      <div class="seg" role="group" aria-label="Period">
+        <button data-range="30d" aria-pressed="true">Last 30 days</button>
+        <button data-range="90d" aria-pressed="false">Last 90 days</button>
+        <button data-range="month" aria-pressed="false">This month</button>
+        <button data-range="lastmonth" aria-pressed="false">Last month</button>
+      </div>
+      <p class="meta" id="meta">Loading…</p>
+    </div>
+  </header>
+
+  <div id="loading" class="card loading">Loading the latest numbers…</div>
+  <div id="error" class="card error" hidden><h2>The numbers can't be shown right now</h2><p id="error-msg"></p></div>
+
+  <div id="content" hidden style="display:grid;gap:18px">
+    <div id="stale" class="banner" hidden>Showing the last numbers we could load. The database didn't answer just now.</div>
+
+    <section class="card hero" aria-labelledby="h-answer">
+      <h2 id="h-answer" class="visually-hidden" style="position:absolute;left:-9999px">The answer</h2>
+      <p class="answer" id="answer"></p>
+      <p class="answer-sub" id="answer-sub"></p>
+      <div class="bars" id="cpb-bars" role="list" aria-label="Cost per booked call by source"></div>
+      <div class="callout" id="callout" hidden></div>
+    </section>
+
+    <section class="card">
+      <h2>Each source at a glance</h2>
+      <p class="sub">Same period, same rules, side by side. Green marks the best value in each line.</p>
+      <div class="grid3" id="src-cards"></div>
+    </section>
+
+    <section class="card">
+      <h2>From lead to call</h2>
+      <p class="sub">How many leads moved through each step. The % is the share of the step before.</p>
+      <div class="tbl-wrap"><table class="data funnel" id="funnel"></table></div>
+    </section>
+
+    <section class="card">
+      <h2>What each step costs</h2>
+      <p class="sub">Spend from the ad spend sheet, divided by the leads, booked calls and shows from that source.</p>
+      <div class="tbl-wrap"><table class="data" id="costs"></table></div>
+    </section>
+
+    <div class="two">
+      <section class="card">
+        <h2>Minutes to first reply</h2>
+        <p class="sub">Typical (median) time from opt-in to our first email. Target: under 5 minutes.</p>
+        <div class="bars" id="speed-bars"></div>
+      </section>
+      <section class="card">
+        <h2>No-show rate</h2>
+        <p class="sub">Calls nobody turned up to, out of calls whose time has passed.</p>
+        <div class="bars" id="noshow-bars"></div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="status" id="status"></div>
+      <details style="margin-top:14px">
+        <summary>How each number is worked out</summary>
+        <dl>
+          <dt>Which leads count</dt><dd>Leads who opted in during the period. Their qualification, booking and show are counted even if they happened later, so each lead is followed from start to finish.</dd>
+          <dt>Leads → Qualified → Booked → Showed</dt><dd>Qualified = the AI rated them a good fit (score 70+). Booked = they booked a call at least once. Showed = they turned up to a call at least once.</dd>
+          <dt>Cost per lead / booked call / show</dt><dd>Money spent on that source in the period (ad spend sheet), divided by the leads, booked calls or shows it produced. A dash means nothing to divide by yet.</dd>
+          <dt>Minutes to first reply</dt><dd>From the moment the lead opted in to the moment our first email was sent. Median = half the leads got a reply faster than this.</dd>
+          <dt>No-show rate</dt><dd>No-shows divided by calls that were either attended or missed. Upcoming and cancelled calls are left out.</dd>
+          <dt>Never blended</dt><dd>Every number is per source. There is no combined total, because a cheap source can hide an expensive one.</dd>
+        </dl>
+      </details>
+      <p class="note" id="footnote"></p>
+    </section>
+  </div>
+</main>
+<div id="tip" role="tooltip"></div>
+</div>
+<script>
+const LABEL = { meta: "Meta ads", website: "Website", referral: "Referrals" };
+const COLOR = { meta: "var(--meta)", website: "var(--website)", referral: "var(--referral)" };
+const $ = (id) => document.getElementById(id);
+const money = (x) => (x === null || x === undefined ? "–" : "$" + (x >= 100 ? Math.round(x).toLocaleString("en-US") : x.toFixed(2).replace(/\.00$/, "")));
+const pct = (x) => (x === null || x === undefined ? "–" : Math.round(x * 100) + "%");
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const name = (k) => `<span class="name"><i class="dot" style="background:${COLOR[k]}"></i>${LABEL[k]}</span>`;
+
+function bars(el, rows, { value, text, sub, tip, best }) {
+  const max = Math.max(...rows.map((r) => value(r) || 0), 1);
+  el.innerHTML = rows.map((r) => {
+    const v = value(r);
+    const w = v === null ? 0 : Math.max(1.5, (v / max) * 100);
+    return `<div class="bar-row" role="listitem">${name(r.key)}
+      <div class="track" data-tip="${esc(tip(r))}"><div class="fill" style="width:${w}%;background:${COLOR[r.key]}"></div></div>
+      <div class="val"><b>${text(r)}</b>${best && best(r) ? '<span class="badge">CHEAPEST</span>' : ""}<small>${sub(r)}</small></div></div>`;
+  }).join("");
+}
+
+function render(d) {
+  const S = d.sources;
+  const by = Object.fromEntries(S.map((s) => [s.key, s]));
+  const fmtDate = (x) => new Date(x + "T00:00:00Z").toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  $("meta").textContent = `${fmtDate(d.range.from)} – ${fmtDate(d.range.to)} · updated ${new Date(d.lastUpdated).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+  $("stale").hidden = !d.stale;
+
+  // 1. the answer
+  $("answer").textContent = d.headline.text;
+  const ranked = d.ranking.map((k) => by[k]);
+  const rest = S.filter((s) => !d.ranking.includes(s.key));
+  if (d.headline.winner) {
+    const w = by[d.headline.winner];
+    $("answer-sub").textContent = `${w.booked} booked calls from ${money(w.spend)} spent. ` + (d.headline.no_bookings || "") + (d.headline.note ? " " + d.headline.note : "");
+  } else $("answer-sub").textContent = d.headline.no_bookings || "";
+  bars($("cpb-bars"), [...ranked, ...rest], {
+    value: (r) => r.cost_per_booked, text: (r) => (r.cost_per_booked === null ? "no bookings" : money(r.cost_per_booked)),
+    sub: (r) => `per booked call · ${r.booked} booked`, best: (r) => r.key === d.headline.winner,
+    tip: (r) => `${LABEL[r.key]}: ${money(r.spend)} spent ÷ ${r.booked} booked calls`,
+  });
+  const cplWinner = [...S].filter((s) => s.cost_per_lead !== null).sort((a, b) => a.cost_per_lead - b.cost_per_lead)[0];
+  if (cplWinner && d.headline.winner && cplWinner.key !== d.headline.winner) {
+    $("callout").hidden = false;
+    $("callout").innerHTML = `<b>Careful:</b> ${LABEL[cplWinner.key]} have the cheapest <i>leads</i> (${money(cplWinner.cost_per_lead)} each), but only ${pct(cplWinner.booked_rate)} of them book a call, vs ${pct(by[d.headline.winner].booked_rate)} for ${LABEL[d.headline.winner]}. Judge sources by booked calls, not by leads.`;
+  } else $("callout").hidden = true;
+
+  // 2. cards
+  const bestOf = (key, lowIsGood = true) => {
+    const vals = S.map((s) => s[key]).filter((v) => v !== null && v !== undefined);
+    return vals.length ? (lowIsGood ? Math.min(...vals) : Math.max(...vals)) : null;
+  };
+  const lines = [
+    ["Spend", "spend", money, null], ["Leads", "leads", (v) => v, null], ["Booked calls", "booked", (v) => v, null],
+    ["Cost per lead", "cost_per_lead", money, true], ["Cost per booked call", "cost_per_booked", money, true],
+    ["Cost per show", "cost_per_show", money, true], ["No-show rate", "no_show_rate", pct, true],
+    ["First reply (median)", "median_reply_minutes", (v) => (v === null ? "–" : v + " min"), true],
+  ];
+  $("src-cards").innerHTML = S.map((s) => `<div class="src-card" style="--c:${COLOR[s.key]}"><h3>${LABEL[s.key]}</h3><dl class="kv">` +
+    lines.map(([l, k, f, low]) => { const best = low !== null && s[k] !== null && s[k] === bestOf(k, low) && S.filter((x) => x[k] !== null).length > 1; return `<dt>${l}</dt><dd class="${best ? "best" : ""}">${f(s[k])}${best ? " ✓" : ""}</dd>`; }).join("") + `</dl></div>`).join("");
+
+  // 3. funnel
+  const steps = [["Leads", "leads"], ["Qualified", "qualified"], ["Booked", "booked"], ["Showed", "showed"]];
+  const maxLeads = Math.max(...S.map((s) => s.leads), 1);
+  $("funnel").innerHTML = `<thead><tr><th>Source</th>${steps.map(([l]) => `<th>${l}</th>`).join("")}</tr></thead><tbody>` +
+    S.map((s) => `<tr><td>${name(s.key)}</td>` + steps.map(([l, k], i) => {
+      const prev = i ? s[steps[i - 1][1]] : null;
+      const share = i && prev ? s[k] / prev : null;
+      return `<td data-tip="${esc(`${LABEL[s.key]} · ${l}: ${s[k]}${i ? ` of ${prev} (${pct(share)})` : ""}`)}"><span class="n">${s[k]}</span><span class="pct">${i ? (prev ? pct(share) + " of " + steps[i - 1][0].toLowerCase() : "–") : "&nbsp;"}</span><div class="mini"><i style="width:${(s[k] / maxLeads) * 100}%;background:${COLOR[s.key]}"></i></div></td>`;
+    }).join("") + `</tr>`).join("") + `</tbody>`;
+
+  // 4. costs table
+  const cols = [["Spend", "spend", false], ["Cost per lead", "cost_per_lead", true], ["Cost per booked call", "cost_per_booked", true], ["Cost per show", "cost_per_show", true]];
+  $("costs").innerHTML = `<thead><tr><th>Source</th>${cols.map(([l]) => `<th>${l}</th>`).join("")}</tr></thead><tbody>` +
+    S.map((s) => `<tr><td>${name(s.key)}</td>` + cols.map(([l, k, mark]) => `<td class="${mark && s[k] !== null && s[k] === bestOf(k) ? "cheapest" : ""}">${money(s[k])}</td>`).join("") + `</tr>`).join("") + `</tbody>`;
+
+  // 5. speed + no-show
+  bars($("speed-bars"), S, {
+    value: (r) => r.median_reply_minutes, text: (r) => (r.median_reply_minutes === null ? "–" : r.median_reply_minutes + " min"),
+    sub: (r) => `${pct(r.within_5_rate)} within 5 min`, tip: (r) => `${LABEL[r.key]}: ${r.replied_within_5} of ${r.replied} leads replied to within 5 minutes`,
+  });
+  bars($("noshow-bars"), S, {
+    value: (r) => r.no_show_rate, text: (r) => pct(r.no_show_rate),
+    sub: (r) => `${r.no_show_calls} of ${r.calls_held} calls`, tip: (r) => `${LABEL[r.key]}: ${r.no_show_calls} no-shows out of ${r.calls_held} calls that were due`,
+  });
+
+  // 6. status + notes
+  const st = d.status || {};
+  const pill = st.automation === "running" ? `<span class="pill ok">● Automation running</span>` : st.automation === "stopped" ? `<span class="pill bad">● Automation stopped (last run ${st.sender_minutes_ago} min ago)</span>` : `<span class="pill unk">● Automation status unknown</span>`;
+  $("status").innerHTML = `${pill}<span>${st.pending_emails ?? "–"} emails scheduled</span><span>${st.failed_emails ? `<b style="color:var(--bad)">${st.failed_emails} failed emails</b>` : "0 failed emails"}</span><span>${st.alerts_24h ?? "–"} alerts in the last 24 h</span>`;
+  const notes = [];
+  if (d.sample_leads) notes.push(`Includes ${d.sample_leads} made-up sample leads from Sep–Nov 2026, loaded so the numbers are realistic. Live leads are added on top.`);
+  notes.push(`Spend comes from ${d.spend_sheet.from === "Google Sheet" ? "the ad spend Google Sheet" : "the ad spend sheet"} (${d.spend_sheet.rows} rows).`);
+  if (d.spend_sheet.problems.length) notes.push(`Skipped in the sheet: ${d.spend_sheet.problems.join("; ")}.`);
+  $("footnote").textContent = notes.join(" ");
+}
+
+let current = "30d";
+async function load(range) {
+  current = range;
+  document.querySelectorAll(".seg button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.range === range)));
+  try {
+    const r = await fetch("/api/dashboard?range=" + encodeURIComponent(range));
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.message || "Unknown problem");
+    if (range !== current) return;
+    render(d);
+    $("loading").hidden = true; $("error").hidden = true; $("content").hidden = false;
+  } catch (e) {
+    $("loading").hidden = true; $("content").hidden = true; $("error").hidden = false;
+    $("error-msg").textContent = e.message === "Failed to fetch" ? "Please check your internet connection and reload." : e.message;
+  }
+}
+document.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => load(b.dataset.range)));
+const tip = $("tip");
+document.addEventListener("mousemove", (e) => {
+  const t = e.target.closest("[data-tip]");
+  if (!t) { tip.style.opacity = 0; return; }
+  tip.textContent = t.dataset.tip; tip.style.opacity = 1;
+  tip.style.left = Math.min(e.clientX + 14, innerWidth - 280) + "px"; tip.style.top = e.clientY + 16 + "px";
+});
+load("30d");
+setInterval(() => load(current), 5 * 60000);
+</script>
+</body>
+</html>

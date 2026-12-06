@@ -1,0 +1,7 @@
+{
+  "rewrites": [
+    { "source": "/apply", "destination": "/optin.html" },
+    { "source": "/refer", "destination": "/optin.html" }
+  ],
+  "functions": { "api/dashboard.mjs": { "includeFiles": "data/**" } }
+}
