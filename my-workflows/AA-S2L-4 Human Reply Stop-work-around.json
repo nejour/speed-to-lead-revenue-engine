@@ -20,7 +20,7 @@
       "type": "n8n-nodes-base.gmailTrigger",
       "typeVersion": 1.4,
       "position": [
-        0,
+        16,
         0
       ],
       "id": "c27577ef-893d-40b7-81e3-7180575b9871",
@@ -89,7 +89,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        224,
+        240,
         0
       ],
       "id": "d0517130-8196-4bc1-ab83-818d5f239387",
@@ -148,6 +148,7 @@
     },
     {
       "parameters": {
+        "mode": "runOnceForEachItem",
         "jsCode": "const pick = (n) => { try { return $(n).item.json; } catch (e) { return null; } };\nconst ev = pick('Read lead reply (Code in JavaScript)') || pick('Read team reply (Code in JavaScript)') || pick('Read GHL takeover (Code in JavaScript)');\nreturn { json: { ...ev, is_new: $json.is_new } };"
       },
       "type": "n8n-nodes-base.code",
@@ -241,6 +242,7 @@
     },
     {
       "parameters": {
+        "mode": "runOnceForEachItem",
         "jsCode": "// ===== from lib/util-work-around.mjs (tested in tests/) =====\n// Small helpers shared by every workflow. Plain JavaScript with no imports,\n// because n8n Code nodes cannot import files: scripts/build-workflows.mjs pastes\n// these functions into the Code nodes, so the tested code is the code that runs.\n\n// 53-bit string hash (cyrb53), run twice with different seeds -> 26 hex chars.\n// Used only to build dedupe keys, not for security.\nfunction hashText(str) {\n  const run = (seed) => {\n    let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;\n    for (let i = 0; i < str.length; i++) {\n      const ch = str.charCodeAt(i);\n      h1 = Math.imul(h1 ^ ch, 2654435761);\n      h2 = Math.imul(h2 ^ ch, 1597334677);\n    }\n    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);\n    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);\n    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, \"0\");\n  };\n  return run(1) + run(7).slice(0, 12);\n}\n\n// Trim, collapse spaces, drop control characters (Postgres rejects \\u0000), cap length.\nfunction cleanText(v, max = 500) {\n  if (v === undefined || v === null) return null;\n  if (Array.isArray(v)) v = v.join(\", \");\n  const s = String(v).replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]/g, \"\").replace(/[ \\t]+/g, \" \").trim();\n  if (!s) return null;\n  return s.length > max ? s.slice(0, max) : s;\n}\n\nfunction isEmail(s) {\n  return typeof s === \"string\" && /^[^\\s@<>()[\\],;:\"]+@[^\\s@<>()[\\],;:\"]+\\.[a-z]{2,}$/i.test(s);\n}\n\nfunction escapeHtml(s) {\n  return String(s ?? \"\").replace(/&/g, \"&amp;\").replace(/</g, \"&lt;\").replace(/>/g, \"&gt;\").replace(/\"/g, \"&quot;\").replace(/'/g, \"&#39;\");\n}\n\n// --- SQL literals --------------------------------------------------------\n// Every value that reaches SQL goes through one of these two functions.\n// Single quotes are doubled (standard_conforming_strings is on in Postgres,\n// so backslashes are plain characters). This is the only escaping path.\nfunction sqlText(v) {\n  if (v === undefined || v === null) return \"null\";\n  return \"'\" + String(v).replace(/\\u0000/g, \"\").replace(/'/g, \"''\") + \"'\";\n}\n\nfunction stripNul(v) {\n  if (typeof v === \"string\") return v.replace(/\\u0000/g, \"\");\n  if (Array.isArray(v)) return v.map(stripNul);\n  if (v && typeof v === \"object\") {\n    const o = {};\n    for (const [k, x] of Object.entries(v)) if (x !== undefined) o[k] = stripNul(x);\n    return o;\n  }\n  return v;\n}\n\nfunction sqlJson(obj) {\n  return sqlText(JSON.stringify(stripNul(obj ?? null))) + \"::jsonb\";\n}\n\nfunction addMinutes(date, minutes) {\n  return new Date(new Date(date).getTime() + minutes * 60000);\n}\n\nfunction toIso(d) {\n  if (d === undefined || d === null || d === \"\") return null;\n  const t = typeof d === \"number\" ? new Date(d < 1e12 ? d * 1000 : d) : new Date(d);\n  return isNaN(t.getTime()) ? null : t.toISOString();\n}\n\nfunction firstName(fullName) {\n  const n = cleanText(fullName, 120);\n  if (!n) return \"there\";\n  return n.split(\" \")[0];\n}\n\nfunction splitName(fullName) {\n  const n = cleanText(fullName, 120) || \"\";\n  const parts = n.split(\" \");\n  return { first: parts[0] || \"\", last: parts.slice(1).join(\" \") };\n}\n\n// GHL \"Webhook\" actions cannot send headers, so GHL sends a shared secret in its\n// custom data (key \"secret\") and n8n compares it with the ghl_webhook_secret\n// setting. Empty setting = no check.\nfunction ghlSecretOk(body, expected) {\n  if (!expected) return true;\n  const cd = (body && (body.customData || body.custom_data)) || {};\n  return String(cd.secret ?? \"\") === String(expected);\n}\n\n// Copy of a GHL webhook body without the secret, safe to store in the database.\nfunction withoutSecret(body) {\n  if (!body || typeof body !== \"object\") return body ?? null;\n  const out = { ...body };\n  for (const k of [\"customData\", \"custom_data\"]) if (out[k] && typeof out[k] === \"object\") { out[k] = { ...out[k] }; delete out[k].secret; }\n  return out;\n}\n\n\n// ===== from lib/ghl-work-around.mjs (tested in tests/) =====\n// GoHighLevel helpers used inside the workflows.\n//\n// The sandbox token cannot call the GHL API (no scopes), so n8n never calls\n// the API. Instead every change is POSTed to ONE GHL workflow,\n// \"AA-S2L Sync from n8n\" (trigger: Inbound Webhook). That GHL workflow\n// creates/updates the contact, moves the deal to the stage, adds the note\n// and adds tags. Its URL is the setting ghl_sync_url.\n\n\nconst SOURCE_NAMES = { meta: \"AA Meta Ads\", website: \"AA Website\", referral: \"AA Referral\" };\n\n// What the GHL workflow does for each event (its first If/Else splits on this).\nconst GHL_EVENTS = [\"new_lead\", \"stage_change\", \"human_takeover\"];\n\nconst str = (v) => (v === undefined || v === null ? \"\" : String(v));\n\n// The one payload shape sent to the GHL workflow. Every field is always present\n// and always a string (\"\" when empty), so the GHL field mapping never breaks.\nfunction ghlSyncBody(event, lead, { stage = \"\", note = \"\", qualification = \"\", tag = \"\" } = {}) {\n  if (!GHL_EVENTS.includes(event)) throw new Error(`Unknown GHL event \"${event}\"`);\n  if (!lead || !lead.email) throw new Error(\"ghlSyncBody needs a lead with an email\");\n  const { first, last } = splitName(lead.full_name);\n  const sourceName = SOURCE_NAMES[lead.source] || \"\";\n  return {\n    event,\n    email: str(lead.email),\n    first_name: str(first),\n    last_name: str(last),\n    full_name: str(lead.full_name),\n    phone: str(lead.phone),\n    company: str(lead.company),\n    website: str(lead.website),\n    source: sourceName,\n    qualification: str(qualification),\n    stage: str(stage),\n    opportunity_name: `${lead.full_name || lead.email} - ${sourceName.replace(\"AA \", \"\") || \"Lead\"}`,\n    note: str(note),\n    tag: str(tag),\n  };\n}\n\n\n// ===== this step =====\nconst r = $('Stop or resume automation (Execute a SQL query)').item.json;\nconst ev = $('Attach dedupe result (Code in JavaScript)').item.json;\nif (!r.changed) return { json: { changed: false } };\nconst who = r.full_name || r.email;\nconst text = r.action === 'pause'\n  ? '🙋 *Automation stopped* for ' + who + ' (' + r.source + '): ' + ev.reason + '. ' + r.cancelled + ' planned email(s) cancelled. Over to you.'\n  : '▶️ *Automation resumed* for ' + who + ' (' + r.source + '). Old emails are not re-sent; new events (bookings) will email again.';\nreturn { json: { changed: true, text, needs_tag: r.action === 'pause' && ev.channel === 'gmail' && !!r.email,\n  ghl: r.email ? ghlSyncBody('human_takeover', r, { tag: 'AA-human-takeover' }) : null } };\n"
       },
       "type": "n8n-nodes-base.code",
@@ -567,7 +569,7 @@
     "callerPolicy": "workflowsFromSameOwner",
     "availableInMCP": false
   },
-  "versionId": "38408234-d133-4b60-bdc8-0709330567db",
+  "versionId": "ae97a126-6ea3-4a97-8c4a-eb61128b6e3d",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "c3005fb383106b154c0cabcf7e6068a406c213ecf488ca0f944eb6a0246db863"
