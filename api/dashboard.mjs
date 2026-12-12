@@ -47,7 +47,9 @@ export function supabaseRpc(url, key) {
 async function loadSpend() {
   const url = process.env.AD_SPEND_CSV_URL;
   if (url) {
-    const res = await fetch(url);
+    let res;
+    try { res = await fetch(url.trim()); }
+    catch (e) { throw Object.assign(new Error(`ad spend sheet could not be fetched: ${e.message}`), { where: "spend" }); }
     if (!res.ok) throw Object.assign(new Error(`ad spend sheet answered HTTP ${res.status}`), { where: "spend" });
     return { ...parseSpendCsv(await res.text()), from: "Google Sheet" };
   }
