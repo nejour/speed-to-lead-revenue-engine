@@ -74,6 +74,13 @@
   .mini { height: 7px; background: var(--track); border-radius: 4px; margin-top: 4px; overflow: hidden; }
   .mini > i { display: block; height: 100%; border-radius: 0 3px 3px 0; }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .num { color: var(--ink-2); font-weight: 600; margin-right: 6px; }
+  .hero-h { margin: 0 0 6px; font-size: 13px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--ink-2); }
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .tile { border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; }
+  .tile h3 { margin: 0 0 8px; font-size: 13.5px; color: var(--ink-2); font-weight: 600; }
+  .tile .big { font-size: 20px; font-weight: 700; }
+  .tile small { display: block; color: var(--ink-2); font-size: 12.5px; margin-top: 4px; }
   .status { display: flex; flex-wrap: wrap; gap: 8px 22px; font-size: 13.5px; color: var(--ink-2); }
   .pill { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; padding: 3px 10px; border-radius: 99px; }
   .pill.ok { background: var(--good-bg); color: var(--good); }
@@ -87,7 +94,7 @@
   #tip { position: fixed; pointer-events: none; background: var(--ink); color: var(--surface); font-size: 13px; padding: 6px 9px; border-radius: 6px; max-width: 260px; z-index: 10; opacity: 0; transition: opacity .08s; }
   [hidden] { display: none !important; }
   @media (max-width: 760px) {
-    .grid3, .two { grid-template-columns: 1fr; }
+    .grid3, .two, .tiles { grid-template-columns: 1fr; }
     .bar-row { grid-template-columns: 1fr auto; }
     .bar-row .track { grid-column: 1 / -1; grid-row: 2; }
     .card, .hero { padding: 18px; }
@@ -118,7 +125,7 @@
     <div id="stale" class="banner" hidden>Showing the last numbers we could load. The database didn't answer just now.</div>
 
     <section class="card hero" aria-labelledby="h-answer">
-      <h2 id="h-answer" class="visually-hidden" style="position:absolute;left:-9999px">The answer</h2>
+      <h2 id="h-answer" class="hero-h"><span class="num">1.</span>The answer</h2>
       <p class="answer" id="answer"></p>
       <p class="answer-sub" id="answer-sub"></p>
       <div class="bars" id="cpb-bars" role="list" aria-label="Cost per booked call by source"></div>
@@ -126,38 +133,47 @@
     </section>
 
     <section class="card">
-      <h2>Each source at a glance</h2>
+      <h2><span class="num">2.</span>Each source at a glance</h2>
       <p class="sub">Same period, same rules, side by side. Green marks the best value in each line.</p>
       <div class="grid3" id="src-cards"></div>
     </section>
 
     <section class="card">
-      <h2>From lead to call</h2>
+      <h2><span class="num">3.</span>From lead to call</h2>
       <p class="sub">How many leads moved through each step. The % is the share of the step before.</p>
       <div class="tbl-wrap"><table class="data funnel" id="funnel"></table></div>
     </section>
 
     <section class="card">
-      <h2>What each step costs</h2>
+      <h2><span class="num">4.</span>What each step costs</h2>
       <p class="sub">Spend from the ad spend sheet, divided by the leads, booked calls and shows from that source.</p>
       <div class="tbl-wrap"><table class="data" id="costs"></table></div>
     </section>
 
     <div class="two">
       <section class="card">
-        <h2>Minutes to first reply</h2>
+        <h2><span class="num">5.</span>Minutes to first reply</h2>
         <p class="sub">Typical (median) time from opt-in to our first email. Target: under 5 minutes.</p>
         <div class="bars" id="speed-bars"></div>
       </section>
       <section class="card">
-        <h2>No-show rate</h2>
+        <h2><span class="num">6.</span>No-show rate</h2>
         <p class="sub">Calls nobody turned up to, out of calls whose time has passed.</p>
         <div class="bars" id="noshow-bars"></div>
       </section>
     </div>
 
     <section class="card">
-      <div class="status" id="status"></div>
+      <h2><span class="num">7.</span>System health</h2>
+      <p class="sub">Is the automation running right now? Read live from the database, not limited to the period above.</p>
+      <div class="tiles" id="health"></div>
+    </section>
+
+    <section class="card">
+      <h2><span class="num">8.</span>Where these numbers come from</h2>
+      <p class="sub">Leads in this period, split into made-up sample history and live leads that came through the automation, plus where the spend comes from.</p>
+      <div class="tbl-wrap"><table class="data" id="origin"></table></div>
+      <p class="note" id="spend-note"></p>
       <details style="margin-top:14px">
         <summary>How each number is worked out</summary>
         <dl>
@@ -169,7 +185,6 @@
           <dt>Never blended</dt><dd>Every number is per source. There is no combined total, because a cheap source can hide an expensive one.</dd>
         </dl>
       </details>
-      <p class="note" id="footnote"></p>
     </section>
   </div>
 </main>
@@ -182,6 +197,7 @@ const $ = (id) => document.getElementById(id);
 const money = (x) => (x === null || x === undefined ? "–" : "$" + (x >= 100 ? Math.round(x).toLocaleString("en-US") : x.toFixed(2).replace(/\.00$/, "")));
 const pct = (x) => (x === null || x === undefined ? "–" : Math.round(x * 100) + "%");
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const HAVE = { meta: "have", website: "has", referral: "have" };
 const name = (k) => `<span class="name"><i class="dot" style="background:${COLOR[k]}"></i>${LABEL[k]}</span>`;
 
 function bars(el, rows, { value, text, sub, tip, best }) {
@@ -218,7 +234,7 @@ function render(d) {
   const cplWinner = [...S].filter((s) => s.cost_per_lead !== null).sort((a, b) => a.cost_per_lead - b.cost_per_lead)[0];
   if (cplWinner && d.headline.winner && cplWinner.key !== d.headline.winner) {
     $("callout").hidden = false;
-    $("callout").innerHTML = `<b>Careful:</b> ${LABEL[cplWinner.key]} have the cheapest <i>leads</i> (${money(cplWinner.cost_per_lead)} each), but only ${pct(cplWinner.booked_rate)} of them book a call, vs ${pct(by[d.headline.winner].booked_rate)} for ${LABEL[d.headline.winner]}. Judge sources by booked calls, not by leads.`;
+    $("callout").innerHTML = `<b>Careful:</b> ${LABEL[cplWinner.key]} ${HAVE[cplWinner.key]} the cheapest <i>leads</i> (${money(cplWinner.cost_per_lead)} each), but only ${pct(cplWinner.booked_rate)} of them book a call, vs ${pct(by[d.headline.winner].booked_rate)} for ${LABEL[d.headline.winner]}. Judge sources by booked calls, not by leads.`;
   } else $("callout").hidden = true;
 
   // 2. cards
@@ -260,15 +276,27 @@ function render(d) {
     sub: (r) => `${r.no_show_calls} of ${r.calls_held} calls`, tip: (r) => `${LABEL[r.key]}: ${r.no_show_calls} no-shows out of ${r.calls_held} calls that were due`,
   });
 
-  // 6. status + notes
+  // 7. system health
   const st = d.status || {};
-  const pill = st.automation === "running" ? `<span class="pill ok">● Automation running</span>` : st.automation === "stopped" ? `<span class="pill bad">● Automation stopped (last run ${st.sender_minutes_ago} min ago)</span>` : `<span class="pill unk">● Automation status unknown</span>`;
-  $("status").innerHTML = `${pill}<span>${st.pending_emails ?? "–"} emails scheduled</span><span>${st.failed_emails ? `<b style="color:var(--bad)">${st.failed_emails} failed emails</b>` : "0 failed emails"}</span><span>${st.alerts_24h ?? "–"} alerts in the last 24 h</span>`;
+  const ago = (m) => (m === null || m === undefined ? "never" : m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`);
+  const state = (s) => (s === "running" ? `<span class="pill ok">● Running</span>` : s === "stopped" ? `<span class="pill bad">● Stopped</span>` : `<span class="pill unk">● Unknown</span>`);
+  $("health").innerHTML = [
+    `<div class="tile"><h3>Email sender (WF3)</h3>${state(st.automation)}<small>Last run ${ago(st.sender_minutes_ago)} · runs every minute</small></div>`,
+    `<div class="tile"><h3>Watchdog (WF6)</h3>${state(st.watchdog)}<small>Last run ${ago(st.watchdog_minutes_ago)} · runs every 5 min</small></div>`,
+    `<div class="tile"><h3>Emails</h3><div class="big">${st.pending_emails ?? "–"}</div><small>scheduled · ${st.failed_emails ? `<b style="color:var(--bad)">${st.failed_emails} failed</b>` : "0 failed"}</small></div>`,
+    `<div class="tile"><h3>Alerts</h3><div class="big">${st.alerts_24h ?? "–"}</div><small>in the last 24 h (Slack + alerts table)</small></div>`,
+  ].join("");
+
+  // 8. where the numbers come from
+  $("origin").innerHTML = `<thead><tr><th>Source</th><th>Sample leads</th><th>Live leads</th><th>Total</th></tr></thead><tbody>` +
+    S.map((s) => `<tr><td>${name(s.key)}</td><td>${s.seed_leads}</td><td>${s.leads - s.seed_leads}</td><td><b>${s.leads}</b></td></tr>`).join("") + `</tbody>`;
+  const sh = d.spend_sheet || {};
   const notes = [];
-  if (d.sample_leads) notes.push(`Includes ${d.sample_leads} made-up sample leads from Sep–Nov 2026, loaded so the numbers are realistic. Live leads are added on top.`);
-  notes.push(`Spend comes from ${d.spend_sheet.from === "Google Sheet" ? "the ad spend Google Sheet" : "the ad spend sheet"} (${d.spend_sheet.rows} rows).`);
-  if (d.spend_sheet.problems.length) notes.push(`Skipped in the sheet: ${d.spend_sheet.problems.join("; ")}.`);
-  $("footnote").textContent = notes.join(" ");
+  notes.push(`Spend: ${sh.from === "Google Sheet" ? "the ad spend Google Sheet" : "the file data/ad-spend.csv"} (${sh.rows} rows${sh.last_date ? `, up to ${fmtDate(sh.last_date)}` : ""}).`);
+  if (sh.last_date && sh.last_date < d.range.to) notes.push(`No spend is recorded after ${fmtDate(sh.last_date)}, so costs for later days are missing.`);
+  if (d.sample_leads) notes.push(`Sample leads are made-up history (Sep–Nov 2026) loaded so the numbers are realistic; live leads are added on top.`);
+  if ((sh.problems || []).length) notes.push(`Skipped in the sheet: ${sh.problems.join("; ")}.`);
+  $("spend-note").textContent = notes.join(" ");
 }
 
 let current = "30d";

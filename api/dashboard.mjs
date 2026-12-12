@@ -85,14 +85,18 @@ export function createHandler({ rpc, now = () => new Date() } = {}) {
       const d = buildDashboard(counts, spend.rows, from, to);
       const st = (statusRows && statusRows[0]) || {};
       const senderAgo = st.sender_last_run ? Math.round((now() - new Date(st.sender_last_run)) / 60000) : null;
+      const watchdogAgo = st.watchdog_last_run ? Math.round((now() - new Date(st.watchdog_last_run)) / 60000) : null;
+      const lastSpendDate = spend.rows.reduce((m, r) => (r.date > m ? r.date : m), "") || null;
       const body = {
         ok: true, lastUpdated: now().toISOString(), range: { key: range, label: RANGES[range], from, to },
         ...d,
-        spend_sheet: { from: spend.from, problems: spend.problems.slice(0, 5), rows: spend.rows.length },
+        spend_sheet: { from: spend.from, problems: spend.problems.slice(0, 5), rows: spend.rows.length, last_date: lastSpendDate },
         sample_leads: d.sources.reduce((s, x) => s + x.seed_leads, 0),
         status: {
           automation: senderAgo === null ? "unknown" : senderAgo <= 5 ? "running" : "stopped",
           sender_minutes_ago: senderAgo,
+          watchdog: watchdogAgo === null ? "unknown" : watchdogAgo <= 10 ? "running" : "stopped",
+          watchdog_minutes_ago: watchdogAgo,
           alerts_24h: st.open_alerts_24h ?? null,
           pending_emails: st.pending_messages ?? null,
           failed_emails: st.failed_messages ?? null,
