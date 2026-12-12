@@ -397,8 +397,9 @@
       "parameters": {
         "model": {
           "__rl": true,
+          "value": "gpt-6.1-terra",
           "mode": "list",
-          "value": "gpt-5-mini"
+          "cachedResultName": "gpt-6.1-terra"
         },
         "responsesApiEnabled": false,
         "options": {
@@ -1157,7 +1158,7 @@
     "executionOrder": "v1",
     "binaryMode": "separate"
   },
-  "versionId": "e811baa3-8ca8-404b-8260-890f54ad7f72",
+  "versionId": "2e8c9a50-4ab7-450a-9916-5d7ede1517f9",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "c3005fb383106b154c0cabcf7e6068a406c213ecf488ca0f944eb6a0246db863"
