@@ -173,3 +173,9 @@ test("a webhook for an appointment GHL does not have is refused", () => {
   const r = normalizeGhlAppointment({ error: { message: "404 - not found" } }, hint);
   assert.equal(r.ok, false); assert.match(r.errors[0], /no appointment FAKE/);
 });
+
+test("booking webhook: a time-only custom start_time falls back to calendar.startTime", async () => {
+  const { normalizeAppointmentWebhook } = await import("../lib/appointments.mjs");
+  const r = normalizeAppointmentWebhook({ calendar: { appointmentId: "a1", startTime: "2026-12-15T09:30:00+02:00" }, customData: { appointment_id: "a1", start_time: "9:30 AM" } });
+  assert.equal(r.start_hint, "2026-12-15T07:30:00.000Z");
+});
