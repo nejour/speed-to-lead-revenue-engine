@@ -221,7 +221,7 @@ return [{ json: { code: all.every((r) => !r.ok) ? 400 : 200, body: { received: a
     messages: { messageValues: [{ message: SYSTEM_PROMPT }] },
   }, [9, 0.2], { retryOnFail: true, maxTries: 2, waitBetweenTries: 3000, onError: "continueRegularOutput" });
   wf.add("OpenAI model", "@n8n/n8n-nodes-langchain.lmChatOpenAi", 1.3, {
-    model: { __rl: true, mode: "list", value: "gpt-5-mini", cachedResultName: "gpt-5-mini" }, responsesApiEnabled: false, builtInTools: {}, options: { timeout: 45000, maxRetries: 2 },
+    model: { __rl: true, mode: "list", value: "gpt-6.1-terra", cachedResultName: "gpt-6.1-terra" }, responsesApiEnabled: false, builtInTools: {}, options: { timeout: 45000, maxRetries: 2 },
   }, [8.7, 1.3], { credentials: CRED.openai });
   wf.add("Answer format", "@n8n/n8n-nodes-langchain.outputParserStructured", 1.3, {
     schemaType: "manual", inputSchema: JSON.stringify(OUTPUT_SCHEMA, null, 2),

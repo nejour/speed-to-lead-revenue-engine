@@ -17,7 +17,7 @@ Supabase (Postgres) holds leads, events, appointments, the outbox and alerts ─
 ```
 
 1. A lead arrives (Meta webhook shape, website form or referral form) tagged with its source. The webhook answers in about a second: accepted / duplicate ignored / rejected.
-2. OpenAI (gpt-5-mini) returns Qualified / Not Qualified / Needs Review, a 0-100 score and a one-line reason. Code checks the answer before it is used.
+2. OpenAI (gpt-6.1-terra) returns Qualified / Not Qualified / Needs Review, a 0-100 score and a one-line reason. Code checks the answer before it is used.
 3. Qualified leads get the booking link (GHL calendar), plus 2 nudges if they don't book. Not Qualified leads get a polite reply. Needs Review leads get a "we'll reply personally" email and the team is pinged in Slack.
 4. GHL calendar changes come back through a GHL workflow. n8n reads the real appointment from the GHL API, compares it with what it stored, and moves the deal: Call Booked, Call Rescheduled, Call Cancelled, No-Show or Showed.
 5. Every email sits in an outbox table first. The sender checks again just before sending, so a reschedule, cancel or human takeover always wins.
